@@ -12,9 +12,18 @@ python server.py --qwenvl path/to/model.gguf # custom VL model
 python server.py --qwenvl --vl-device 1      # VL on GPU 1 (2nd GPU), ASR on GPU 0
 python server.py --asr-device 0 --qwenvl --vl-device 1  # explicit GPU assignment
 python web_server.py                         # Web UI, binds 0.0.0.0:8001
+python web_server.py --https                 # same over HTTPS (self-signed) — needed for mic off-localhost
 ```
 
 Server loads models in the background; poll `GET /health` until `"status": "ready"`.
+
+**As a daemon** (systemd *user* units, no sudo): `./systemd/install.sh` symlinks
+`systemd/qwen-asr.service` (≙ `CAPTURE_AUDIO=true CUDA_VISIBLE_DEVICES=1 python server.py --qwenvl`)
+and `systemd/qwen-asr-web.service` into `~/.config/systemd/user`, enables linger so they run
+at boot and after logout, and starts them. API keys go in `~/.config/qwen-asr/env`
+(`KEY=value`, mode 600) — systemd does not read `~/.bashrc`. Manage with
+`systemctl --user {status,restart,stop} qwen-asr qwen-asr-web` and
+`journalctl --user -u qwen-asr -f`. Edit the unit, then `systemctl --user daemon-reload`.
 
 **Requires `llama-server` (llama.cpp ≥ b9173) on `PATH`.** Earlier builds load the model and
 encode audio but transcribe everything as empty output. Build it with:
@@ -87,9 +96,27 @@ between two sockets.
 
 **Auto-answer + manual Ask-AI**: when a transcription segment ends with `?` (matched by `isQuestion()` — trailing `?` only, so self-answered segments like *"How much do you remember? Not much."* are skipped), `scheduleAutoAnswer()` arms a 10 s timer. The timer is cancelled if (a) a new VAD utterance starts at the mic level (`processVADFrame` → `cancelAutoAnswer()`), (b) the next final segment isn't itself a question, or (c) the user manually sends a chat message. On fire, it calls `askAIAboutSegment(-1, null, questionText)` which streams a response into the chat. Every segment also shows a **💬 Answer** button (questions) or **💬 Explain** button (statements) on hover; clicking routes through the same `askAIAboutSegment(idx, btn)` and bypasses the 10 s wait. Silence is measured from the mic VAD, not from ASR `final` arrivals, so ASR decoding lag does not eat into the 10 s window.
 
-**Chat backend**: `POST /api/chat` on `web_server.py`. Server URL configurable via ⚙ settings button (persisted to `localStorage` and `POST /api/config`).
+**Meeting Summary**: button next to Send, shown only when `/api/models` reports
+`"summary": true` (server has `GEMINI_API_KEY` or `GOOGLE_API_KEY`). Sends the **whole**
+session transcript — original `entry.text` only, never `entry.translated` — to
+`POST /api/summary`, which always uses Gemini regardless of the chat model picker. Unlike
+`/api/chat` it does not trim the transcript to the last 12k chars, since a summary of only the
+tail would silently drop the start of the meeting. Result is streamed into the chat as a
+normal assistant message.
 
-**Microphone**: requires a **secure context** — access via `http://localhost:8001`, not an IP over HTTP.
+**Chat backend**: `POST /api/chat` on `web_server.py`. The transcript sent with each message
+is trimmed to the most recent 12k chars, except for Gemini, which gets it whole; the model
+picker therefore defaults to Gemini when it is available (else the first listed, Local VL).
+The 🖼 image button is still Local-VL-only. Server URL configurable via ⚙ settings button (persisted to `localStorage` and `POST /api/config`).
+
+**Microphone**: browsers only allow `getUserMedia` in a **secure context** (HTTPS or
+`localhost`) — the same reason hosted tools like Otter work anywhere. To record from another
+machine, run `web_server.py --https` (self-signed cert generated once in `certs/`, covering
+localhost, the hostname and its IPs; accept the warning once) or pass `--ssl-certfile`/
+`--ssl-keyfile`. Over HTTPS the page cannot open `ws://` (mixed content), so it routes all ASR
+traffic through the `/asr/*` relay on `web_server.py` (WebSocket + `/health` + `/capture/raw`),
+which forwards to the host/port saved via `/api/config`; over HTTP it still connects to the
+ASR server directly.
 
 **Audio source selector**: 🎙 Mic (echo/noise cancellation on) vs 🔊 Speaker (all processing off for line-in). Changes VAD thresholds: Mic uses `silenceTrigger=20`, `energyThreshold=0.018`, `maxUttFrames=400` (~12 s force-flush); Speaker uses `silenceTrigger=30`, `energyThreshold=0.006`, `maxUttFrames=400` (~12 s force-flush).
 
@@ -301,6 +328,7 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 | `ASR_CTX_SIZE` / `VL_CTX_SIZE` | `8192` | `-c` context size |
 | `ASR_NGL` / `VL_NGL` | `99` | layers to offload to GPU |
 | `ASR_PARALLEL` | `2` | llama-server `--parallel` slots |
+| `ASR_SLEEP_IDLE_S` / `VL_SLEEP_IDLE_S` | `300` | llama-server `--sleep-idle-seconds`: unload weights after idle (ASR 3.8 GB → 0.2 GB VRAM), ~3 s reload on next request; `/health`/`/props` don't wake it; `-1` keeps resident |
 | `STREAM_VAD_BACKEND` | `silero` | `silero` or `webrtc` for server-side re-segmentation |
 | `STREAM_VAD_TARGET_S` | `8.0` | merge speech regions toward this length |
 | `STREAM_VAD_MAX_S` | `15.0` | hard cap per segment |
@@ -329,6 +357,8 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 | `--asr-host` | `localhost` | ASR server host |
 | `--asr-port` | `9002` | ASR server port |
 | `--port` | `8001` | Web server port |
+| `--https` | off | Serve HTTPS with an auto-generated self-signed cert in `certs/` |
+| `--ssl-certfile` / `--ssl-keyfile` | — | Use your own cert/key (env `SSL_CERTFILE`/`SSL_KEYFILE`) |
 
 ## Web Server API Endpoints
 
@@ -338,12 +368,15 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 | `/viewer` | GET | Serve `web/viewer.html` (no-cache) |
 | `/api/chat` | POST | SSE chat stream — routes to Claude/Gemini/Mistral/local-vl |
 | `/api/translate` | POST | Translate a text segment via VL model |
+| `/api/summary` | POST | SSE meeting summary of the full transcript via Gemini |
 | `/api/extract-context` | POST | Parse PDF/MD/TXT; returns first 4000 chars |
 | `/api/models` | GET | List available models; `?all=true` includes disabled ones |
 | `/api/config` | POST | Save ASR host/port to persistent JSON |
 | `/api/session/push` | POST | Instructor pushes full session state to broadcast |
 | `/api/session/partial` | POST | Instructor pushes live partial text |
 | `/api/session/stream` | GET | SSE stream for viewers |
+| `/asr/transcribe-streaming` | WS | Relay to the ASR server's streaming socket (used over HTTPS) |
+| `/asr/{path}` | GET/POST | Relay to ASR HTTP endpoints, e.g. `/health`, `/capture/raw` |
 
 ## Key Notes
 
@@ -356,4 +389,7 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 - **Translation history**: `entry.translated` stored in session alongside `entry.text`; persisted to `localStorage` and broadcast via SSE so viewers receive translations.
 - **HTML caching**: `web/index.html` and `web/viewer.html` served with `Cache-Control: no-cache` headers.
 - **Context stripping** (`strip_prompt()` in `server.py`): removes instruction prompts from ASR output when a vocabulary context is provided. Uses sentinel tags, instruction markers, exact-line matching, and prefix detection as cascading fallbacks.
+- **Gemini**: key from `GEMINI_API_KEY` or `GOOGLE_API_KEY`; model defaults to the
+  `gemini-flash-latest` alias (override with `GEMINI_MODEL`). The old pinned
+  `gemini-2.0-flash` was retired and returned 404.
 - **API keys**: server reads from env vars; clients can override per-request via `api_keys` field in `/api/chat`. Viewer stores its own keys in `localStorage` only.

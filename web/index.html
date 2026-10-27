@@ -368,6 +368,25 @@ body::after {
 #send-btn:hover { opacity: .85; }
 #send-btn:active { transform: scale(.97); }
 #send-btn:disabled { opacity: .3; cursor: default; }
+#summary-btn {
+  display: none;            /* shown by fetchModels() when the server has a Gemini key */
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  padding: 0 14px;
+  cursor: pointer;
+  font-family: 'Syne', sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  white-space: nowrap;
+  transition: opacity .15s, transform .1s;
+  flex-shrink: 0;
+}
+#summary-btn:hover { opacity: .85; }
+#summary-btn:active { transform: scale(.97); }
+#summary-btn:disabled { opacity: .3; cursor: default; }
 
 /* Lightbox */
 #lightbox {
@@ -722,6 +741,7 @@ body::after {
       <input type="file" id="img-input" accept="image/*" style="display:none">
       <textarea id="chat-input" rows="1" placeholder="Ask about the transcription… (Enter to send)"></textarea>
       <button id="send-btn" disabled>Send</button>
+      <button id="summary-btn" title="Summarize the whole session transcript with Gemini">Meeting Summary</button>
     </div>
   </main>
 
@@ -844,8 +864,18 @@ function getServerBase() {
   const port = localStorage.getItem('asr_port') || '9002';
   return { host, port };
 }
-function asrWsUrl()   { const {host,port} = getServerBase(); return `ws://${host}:${port}/transcribe-streaming`; }
-function asrHttpUrl() { const {host,port} = getServerBase(); return `http://${host}:${port}`; }
+// An HTTPS page cannot open ws:// or fetch http:// (mixed content), so over HTTPS
+// all ASR traffic goes through web_server.py's /asr relay on this same origin,
+// which forwards to the host/port saved via /api/config.
+const ASR_VIA_RELAY = location.protocol === 'https:';
+function asrWsUrl() {
+  if (ASR_VIA_RELAY) return `wss://${location.host}/asr/transcribe-streaming`;
+  const {host,port} = getServerBase(); return `ws://${host}:${port}/transcribe-streaming`;
+}
+function asrHttpUrl() {
+  if (ASR_VIA_RELAY) return `${location.origin}/asr`;
+  const {host,port} = getServerBase(); return `http://${host}:${port}`;
+}
 
 // Settings panel
 document.getElementById('settings-btn').addEventListener('click', () => {
@@ -969,6 +999,16 @@ function rawPush(frame) {
   _rawChunks.push(new Float32Array(frame));   // copy: caller reuses the buffer
   _rawSamples += frame.length;
 }
+// Set while a raw upload is in flight, so closing the tab mid-upload prompts
+// rather than silently killing the request (the other way a capture was lost).
+let _rawUploading = false;
+window.addEventListener('beforeunload', e => {
+  if (!_rawUploading) return;
+  e.preventDefault();
+  e.returnValue = '';   // required by older browsers to trigger the prompt
+  return '';
+});
+
 async function rawUpload() {
   if (!_rawChunks || !_rawSamples) { _rawChunks = null; return; }
   const pcm = new Int16Array(_rawSamples);
@@ -981,15 +1021,22 @@ async function rawUpload() {
   }
   _rawChunks = null; _rawSamples = 0;
   const name = (getSession()?.name || 'session').slice(0, 64);
-  const {host, port} = getServerBase();
-  const url = `http://${host}:${port}/capture/raw?session=${encodeURIComponent(name)}`;
+  const url = `${asrHttpUrl()}/capture/raw?session=${encodeURIComponent(name)}`;
+  const secs = (pcm.length / 16000).toFixed(1);
+  _rawUploading = true;
+  setRecStatus(`Saving capture (${(pcm.byteLength / 1048576).toFixed(0)} MB)…`);
   try {
-    // keepalive lets the upload survive the page being backgrounded, which is
-    // the normal case on a phone right after tapping Stop.
+    // No keepalive: the spec caps keepalive bodies at 64 KiB *shared across all
+    // inflight keepalive requests in the page* (pushToServer's beacons draw on
+    // the same quota), and browsers enforce it by aborting the socket rather
+    // than failing fast — which arrived server-side as ClientDisconnect and lost
+    // the capture. A real session is tens of MB, so keepalive could never have
+    // carried it anyway; the page is instead held open by _rawUploading above.
     await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/octet-stream'},
-                      body: pcm.buffer, keepalive: pcm.byteLength < 60000});
-    console.log(`[capture] uploaded raw session (${(pcm.length/16000).toFixed(1)}s)`);
+                      body: pcm.buffer});
+    console.log(`[capture] uploaded raw session (${secs}s)`);
   } catch (e) { console.warn('[capture] raw upload failed', e); }
+  finally { _rawUploading = false; setRecStatus('Idle'); }
 }
 function vadProfile() { return VAD_PROFILES[document.getElementById('audio-src-select').value] || VAD_PROFILES.mic; }
 function SILENCE_TRIGGER()  { return vadProfile().silenceTrigger; }
@@ -1281,6 +1328,63 @@ async function sendChatMessage() {
     renderChat();
   } finally {
     saveState(); btn.disabled=false;
+    scheduleRenderMermaid(document.getElementById('messages'));
+  }
+}
+
+// Summarizes the whole session with Gemini via /api/summary. Uses the original
+// text only (getTranscriptionText reads entry.text, never entry.translated), and
+// is independent of the chat model picker: summaries always go to Gemini.
+async function requestMeetingSummary() {
+  const s=getSession(); if(!s) return;
+  const transcript=getTranscriptionText();
+  if (!transcript.trim()) { alert('This session has no transcript yet.'); return; }
+  cancelAutoAnswer();
+
+  const n=s.transcription.length;
+  s.messages.push({role:'user', content:`📝 Meeting summary of the full transcript (${n} segment${n===1?'':'s'})`, time:fmtTime()});
+  const asstMsg={role:'assistant', content:'', time:fmtTime()};
+  s.messages.push(asstMsg);
+  saveState(); renderChat();
+
+  const sendBtn=document.getElementById('send-btn'), sumBtn=document.getElementById('summary-btn');
+  sendBtn.disabled=true; sumBtn.disabled=true; sumBtn.textContent='Summarizing…';
+  try {
+    const resp = await fetch('/api/summary', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({transcription: transcript, context: contextText}),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(()=>({detail:resp.statusText}));
+      asstMsg.content = `⚠ ${err.detail||resp.statusText}`;
+      return;
+    }
+    const reader=resp.body.getReader(), dec=new TextDecoder();
+    const box=document.getElementById('messages');
+    let buf='';
+    while (true) {
+      const {done,value}=await reader.read(); if(done) break;
+      // Buffer partial lines: a long summary arrives in network chunks that can
+      // split an SSE `data:` line in two.
+      buf += dec.decode(value, {stream:true});
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const payload=line.slice(6); if(payload==='[DONE]') continue;
+        try {
+          const d=JSON.parse(payload);
+          if (d.text) asstMsg.content+=d.text;
+          if (d.error) asstMsg.content+=`\n\n⚠ ${d.error}`;
+        } catch {}
+      }
+      renderChat(); scrollBottom(box);
+    }
+  } catch(e) {
+    asstMsg.content=`⚠ Network error calling /api/summary\n${e.message}`;
+  } finally {
+    saveState(); renderChat();
+    sendBtn.disabled=false; sumBtn.disabled=false; sumBtn.textContent='Meeting Summary';
     scheduleRenderMermaid(document.getElementById('messages'));
   }
 }
@@ -1722,8 +1826,7 @@ async function startRecording() {
   // discarded by the server's 403.
   captureEnabled = true;
   try {
-    const {host, port} = getServerBase();
-    const h = await (await fetch(`http://${host}:${port}/health`)).json();
+    const h = await (await fetch(`${asrHttpUrl()}/health`)).json();
     captureEnabled = !!h.capture_audio;
     console.log('[capture] server capture_audio =', captureEnabled);
   } catch (e) {
@@ -1736,7 +1839,7 @@ async function startRecording() {
     const isLocalhost = ['localhost','127.0.0.1','::1'].includes(location.hostname);
     const msg = isLocalhost
       ? 'Your browser denied microphone access. Check browser permissions.'
-      : `Microphone requires a secure context.\n\nOpen this page via http://localhost:8001 instead of the IP address, or serve it over HTTPS.`;
+      : `Microphone requires a secure context (HTTPS or localhost).\n\nRestart the web server with \`python web_server.py --https\` and open https://${location.hostname}:${location.port || 8001}.`;
     alert(msg); return;
   }
 
@@ -1777,11 +1880,10 @@ async function startRecording() {
   setRecStatus('Listening…');
 }
 
-function stopRecording() {
+async function stopRecording() {
   isRecording=false;
   if (CONTINUOUS_CAPTURE) { if (currentUtt) { currentUtt.stop(); currentUtt = null; } }
   else if (isSpeaking) flushUtterance();
-  rawUpload();
   isSpeaking=false;
   if(processor){processor.disconnect();processor=null;}
   if(audioCtx){audioCtx.close().catch(()=>{});audioCtx=null;}
@@ -1790,6 +1892,10 @@ function stopRecording() {
   document.getElementById('mic-btn').className='idle';
   document.getElementById('mic-label').textContent='Record';
   setRecStatus('Idle');
+  // Last, and awaited: the upload is tens of MB and takes seconds, so it must
+  // not race the teardown above, and rawUpload() owns the status line while it
+  // runs. Fire-and-forget here is what let a closing tab abort the request.
+  await rawUpload();
 }
 
 document.getElementById('mic-btn').addEventListener('click',()=>{
@@ -1822,6 +1928,7 @@ chatInput.addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendChatMessage();}
 });
 document.getElementById('send-btn').addEventListener('click',sendChatMessage);
+document.getElementById('summary-btn').addEventListener('click',requestMeetingSummary);
 document.getElementById('new-btn').addEventListener('click',createSession);
 document.getElementById('popout-btn').addEventListener('click', () => {
   const w = 400, h = 620;
@@ -1930,11 +2037,16 @@ async function fetchModels(host, port) {
       sel.innerHTML = data.models.map(m =>
         `<option value="${m.id}">${esc(m.label)}</option>`
       ).join('');
-      // Restore previous selection if still available
-      if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+      // Restore previous selection if still available; otherwise default to
+      // Gemini, the only option that sees the whole transcript (the others,
+      // notably Local VL's 8k context, get only the most recent 12k chars).
+      const has = id => [...sel.options].some(o => o.value === id);
+      if (has(prev)) sel.value = prev;
+      else if (has('gemini')) sel.value = 'gemini';
       vlAvailable = data.models.some(m => m.id === 'local-vl');
     }
     document.getElementById('translate-lang-wrap').style.display = vlAvailable ? 'flex' : 'none';
+    document.getElementById('summary-btn').style.display = data.summary ? 'block' : 'none';
     renderTranscriptionPanel();
     updateImgBtn();
   } catch(e) {

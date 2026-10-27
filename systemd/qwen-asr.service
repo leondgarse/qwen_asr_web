@@ -1,0 +1,26 @@
+# systemd *user* unit — no sudo needed. Install: ./systemd/install.sh
+[Unit]
+Description=Qwen3-ASR transcription server (+ Qwen3-VL), llama.cpp backend
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/data/gwwang/workspace/qwen_asr_web
+# API keys and local overrides (not in git). Missing file is fine.
+EnvironmentFile=-%h/.config/qwen-asr/env
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CUDA_VISIBLE_DEVICES=1
+Environment=CAPTURE_AUDIO=true
+# Unload ASR / VL weights from the GPU after 5 min idle; reloaded on next request.
+Environment=ASR_SLEEP_IDLE_S=300
+Environment=VL_SLEEP_IDLE_S=300
+ExecStart=/home/gwwang/virtualenvs/workon312/bin/python server.py --qwenvl
+# The llama-server children share this cgroup, so stop/restart kills them too.
+KillMode=control-group
+TimeoutStopSec=30
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

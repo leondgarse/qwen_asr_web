@@ -189,7 +189,7 @@ Start the web UI server alongside the ASR server:
 ```bash
 # Set at least one AI provider API key
 ANTHROPIC_API_KEY=sk-...  python web_server.py   # Claude
-GOOGLE_API_KEY=...         python web_server.py   # Gemini
+GEMINI_API_KEY=...         python web_server.py   # Gemini (GOOGLE_API_KEY also works); enables Meeting Summary
 MISTRAL_API_KEY=...        python web_server.py   # Mistral
 ```
 
@@ -226,7 +226,7 @@ The left/right panel boundary is a draggable divider; width is saved to `localSt
 
 **Settings** (⚙): collapsible panel in the transcription header to configure ASR server host/port. Settings are saved to `localStorage` and synced to `web_server.py` via `POST /api/config`.
 
-> **Microphone** requires a secure context. Access via `http://localhost:8001`, not an IP address over HTTP. For remote access, use HTTPS (self-signed cert with `openssl req -x509 ...`).
+> **Microphone** requires a secure context (HTTPS or localhost). For access from another machine, run `python web_server.py --https` and open `https://<host>:8001` (accept the self-signed certificate once), or supply your own with `--ssl-certfile`/`--ssl-keyfile`. ASR traffic is then relayed through the web server, so only port 8001 needs to be reachable.
 
 **Remote access via SSH tunnel** (single port, no VL port needed):
 

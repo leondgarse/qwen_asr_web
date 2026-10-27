@@ -64,6 +64,7 @@ import soundfile as sf
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.requests import ClientDisconnect
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -92,6 +93,11 @@ VL_CTX_SIZE = int(os.getenv("VL_CTX_SIZE", "8192"))
 ASR_NGL = os.getenv("ASR_NGL", "99")
 VL_NGL = os.getenv("VL_NGL", "99")
 ASR_PARALLEL = int(os.getenv("ASR_PARALLEL", "2"))
+# llama-server unloads the weights after this many idle seconds and reloads them
+# on the next request (~3 s for ASR); /health and /props do not wake it.
+# Measured: ASR VRAM 3.8 GB -> 0.2 GB while asleep. -1 keeps models resident.
+ASR_SLEEP_IDLE_S = int(os.getenv("ASR_SLEEP_IDLE_S", "600"))
+VL_SLEEP_IDLE_S = int(os.getenv("VL_SLEEP_IDLE_S", "600"))
 MAX_NEW_TOKENS = int(os.getenv("MAX_NEW_TOKENS", "512"))
 # Generous by default: a first run with no local GGUF downloads ~2.5 GB (ASR) or
 # ~3.3 GB (VL) before the server binds its port.
@@ -727,7 +733,8 @@ def _check_llama_server() -> None:
 
 
 def _start_llama_server(model: str, mmproj: str, port: int, device: str, ctx: int, ngl: str,
-                        parallel: int, tag: str, hf_repo: str = "") -> subprocess.Popen:
+                        parallel: int, tag: str, hf_repo: str = "",
+                        sleep_idle_s: int = -1) -> subprocess.Popen:
     """Start a llama-server for one model.
 
     Prefers local GGUF files. If either half of the pair is missing and hf_repo is
@@ -763,6 +770,7 @@ def _start_llama_server(model: str, mmproj: str, port: int, device: str, ctx: in
         "-ngl", str(ngl),
         "-c", str(ctx),
         "--parallel", str(parallel),
+        "--sleep-idle-seconds", str(sleep_idle_s),
     ]
     env = os.environ.copy()
     # Left over from the previous vLLM CPU backend; they break llama.cpp GPU offload.
@@ -815,7 +823,7 @@ def load_models():
             proc = _start_llama_server(
                 _cli.asr_model, _cli.asr_mmproj, ASR_INTERNAL_PORT,
                 ASR_DEVICE, ASR_CTX_SIZE, ASR_NGL, ASR_PARALLEL, "ASR",
-                hf_repo=_cli.asr_hf,
+                hf_repo=_cli.asr_hf, sleep_idle_s=ASR_SLEEP_IDLE_S,
             )
             models["_asr_proc"] = proc
             if not _wait_ready(ASR_INTERNAL_PORT, proc, "ASR"):
@@ -837,7 +845,7 @@ def load_models():
             proc = _start_llama_server(
                 VL_MODEL_NAME, _cli.vl_mmproj, VL_PORT,
                 VL_DEVICE, VL_CTX_SIZE, VL_NGL, 1, "VL",
-                hf_repo=_cli.vl_hf,
+                hf_repo=_cli.vl_hf, sleep_idle_s=VL_SLEEP_IDLE_S,
             )
             models["_vl_proc"] = proc
             if _wait_ready(VL_PORT, proc, "VL") and _check_modality(VL_PORT, "vision", "VL"):
@@ -928,7 +936,15 @@ async def capture_raw(request: Request, session: str = Query("session")):
     """
     if not CAPTURE_AUDIO:
         raise HTTPException(status_code=403, detail="capture disabled (set CAPTURE_AUDIO=true)")
-    body = await request.body()
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        # The browser hung up mid-body: tab closed, navigated, or the upload was
+        # aborted. Nothing is recoverable — a partial int16 stream is not a
+        # fixture — but capture must never surface as a 40-line ASGI traceback
+        # during a live lecture, so log it and return like any other failure.
+        logger.warning("capture: client disconnected during raw upload for %r — session not saved", session)
+        return {"saved": False, "reason": "client disconnected"}
     if not body:
         raise HTTPException(status_code=400, detail="empty body")
     pcm = np.frombuffer(body, dtype=np.int16)
@@ -1184,4 +1200,6 @@ async def websocket_endpoint(
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=_cli.port)
+    # Open streaming WebSockets would otherwise hold shutdown (and the llama-server
+    # cleanup in lifespan) indefinitely.
+    uvicorn.run(app, host="0.0.0.0", port=_cli.port, timeout_graceful_shutdown=5)

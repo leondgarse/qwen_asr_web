@@ -1,0 +1,18 @@
+# systemd *user* unit — no sudo needed. Install: ./systemd/install.sh
+[Unit]
+Description=Qwen3-ASR web UI (port 8001)
+After=network-online.target qwen-asr.service
+Wants=qwen-asr.service
+
+[Service]
+Type=simple
+WorkingDirectory=/mnt/data/gwwang/workspace/qwen_asr_web
+EnvironmentFile=-%h/.config/qwen-asr/env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/gwwang/virtualenvs/workon312/bin/python web_server.py
+TimeoutStopSec=15
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
