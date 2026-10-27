@@ -91,6 +91,71 @@ Poll `GET /health` until `"status": "ready"` before sending requests.
 | `ASR_DEVICE` | `""` | GPU index for ASR model (overridden by `--asr-device`) |
 | `VL_DEVICE` | `""` | GPU index for VL subprocess (overridden by `--vl-device`); empty = share GPU with ASR |
 | `ENABLE_ASR_MODEL` | `true` | |
+| `SPEECH_GATE` | `true` | Skip non-speech audio and collapse repetition loops even without a context — otherwise room noise decodes as invented text |
+| `CAPTURE_AUDIO` | `false` | Save session audio under `captures/` for testing (see below) |
+| `CAPTURE_MAX_MB` | `20480` | Stop saving per-utterance WAVs past this size; the raw session stream is always saved |
+| `LLAMA_WATCHDOG_S` | `10` | How often to check that the llama-server children are alive; a crashed one is restarted |
+
+### Run as a service (systemd)
+
+Two systemd **user** units — no sudo — keep the ASR server and the Web UI running at boot,
+after logout, and across crashes:
+
+| Unit | Runs |
+|---|---|
+| `qwen-asr` | `CAPTURE_AUDIO=true CUDA_VISIBLE_DEVICES=1 python server.py --qwenvl` (ASR + VL) |
+| `qwen-asr-web` | `python web_server.py` (port 8001) |
+
+```bash
+./systemd/install.sh    # symlink units into ~/.config/systemd/user, enable linger, start both
+```
+
+**API keys** go in `~/.config/qwen-asr/env` (`KEY=value` per line, mode 600, created empty
+by the installer). systemd does not read `~/.bashrc`, so keys exported there are invisible to
+the services:
+
+```bash
+echo 'GEMINI_API_KEY=...' >> ~/.config/qwen-asr/env
+systemctl --user restart qwen-asr-web
+```
+
+**Day to day:**
+
+```bash
+systemctl --user status qwen-asr qwen-asr-web       # running? since when?
+systemctl --user restart qwen-asr                   # after pulling changes to server.py
+systemctl --user restart qwen-asr-web               # after changes to web_server.py (HTML needs no restart)
+systemctl --user stop qwen-asr qwen-asr-web
+journalctl --user -u qwen-asr -f                    # follow the ASR log (includes llama-server output)
+journalctl --user -u qwen-asr-web --since today     # Web UI access log
+curl -s localhost:9002/health | python -m json.tool # capture state, llama-server restart counts
+```
+
+To change flags or env vars, edit `systemd/qwen-asr.service` (the installed unit is a symlink
+to it), then `systemctl --user daemon-reload && systemctl --user restart qwen-asr`. Settings
+that are machine-specific and not worth committing belong in `~/.config/qwen-asr/env`
+instead; both units read it.
+
+**Crash recovery.** `Restart=always` covers the Python processes. The llama-server children
+(ASR on 9003, VL on 9004) are supervised by `server.py` itself: if one exits — e.g. a CUDA
+fault — it is restarted within ~`LLAMA_WATCHDOG_S`, and `/health` counts it in
+`llama_restarts`. Without this, a VL crash would leave translation failing for the rest of a
+session while everything else looked healthy.
+
+**Captured audio** lands in `captures/<session name>/`: a `*_RAW.wav` of the whole recording,
+written when you press stop, plus per-utterance WAVs and `transcript.jsonl`. Check
+`/health` → `capture` before an important session: `utterances_ok: false` means the
+directory is over `CAPTURE_MAX_MB` (prune old sessions). If the server ever fails to save the
+raw stream, the browser downloads it as a WAV instead.
+
+**Who used it.** The Web UI log records the client IP of every request (no user identity):
+
+```bash
+journalctl --user -u qwen-asr-web --since today --no-pager \
+  | grep -oE 'INFO: +[0-9.]+' | awk '{print $2}' | sort | uniq -c
+```
+
+Instructor pages post to `/api/session/push`; viewers hold `/api/session/stream` open.
 
 ### 2. Transcribe a file or URL
 
@@ -298,6 +363,9 @@ curl -F "files=@audio.wav" "http://localhost:9002/transcribe?language=English"
 ```json
 {
   "status": "ready",
+  "capture_audio": true,
+  "capture": {"enabled": true, "dir_mb": 1606, "max_mb": 20480, "disk_free_mb": 540084, "utterances_ok": true},
+  "llama_restarts": {"ASR": 0, "VL": 0},
   "limits": {"max_concurrent_decode": 4, "max_concurrent_infer": 1},
   "memory": {"ram_total_mb": N, "ram_available_mb": N, "gpu_allocated_mb": N, "gpu_reserved_mb": N}
 }

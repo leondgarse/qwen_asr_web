@@ -256,9 +256,14 @@ never passes through `web_server.py` — the browser opens its WebSocket straigh
 server — so capture necessarily lives here. Audio is
 saved *before* auto-gain, so a capture reflects what the browser actually sent. The client
 passes its session name in the `start` message, so a whole lecture groups into one directory
-even though each utterance is a separate WebSocket. `CAPTURE_MAX_MB` (default 2048) stops the
-directory growing without bound, and every failure is logged and swallowed — capture must never
-break a live lecture.
+even though each utterance is a separate WebSocket. `CAPTURE_MAX_MB` (default 20480) stops the
+directory growing without bound, but only throttles utterance WAVs: the raw stream is always
+written, since at the old 2048 MB default the cap silently discarded a whole 40-min meeting
+while `/capture/raw` still reported success. It now returns `saved: false` on failure, the
+browser then downloads the recording as a WAV, and `/health` → `capture` reports directory
+size, cap and free disk. Every failure is logged and swallowed — capture must never break a
+live lecture. Clients that send no session name get one timestamped directory per WebSocket,
+i.e. one per utterance; those are test leftovers and safe to prune.
 
 `replay_capture.py` turns a capture back into a fixture:
 
@@ -305,6 +310,17 @@ layers *prevent* the generation, verified 6/6 leaks blocked with 5/5 real speech
 
 Set `CONTEXT_GUARD=false` to disable.
 
+**Speech gate (`SPEECH_GATE`).** Layers 1-2 above, plus `collapse_repeats(max_rep=2)`, also
+run when *no* context is set. `vad_split()` sends a buffer whole when it finds no speech, and
+the model invents text on room noise: a real meeting opened with 9 min of "The first is the
+first of the three." ×8, song lyrics and "oh, oh, oh…" loops. Over 2829 captured utterances,
+all 6 below the 0.05 ratio were hallucinations and none lay between 0.05 and 0.15.
+
+**llama-server watchdog.** `llama_watchdog()` restarts a child that exits after a successful
+startup (backoff to 5 min). The Python process survives its children, so systemd never
+restarts anything: a VL CUDA fault (`illegal instruction` in `mul_mat_q`) once left
+translation returning 500 for the rest of a meeting.
+
 Measured against a human-checked transcript (`data/08_19_1_10min.txt`, 1279 words):
 **12.4% WER** through `/transcribe`. For reference, on the same audio the browser's live RMS
 VAD scores 25.6% and `client_file.py`'s webrtcvad scores 26.0%.
@@ -339,7 +355,9 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 | `CONTEXT_GUARD_OVERLAP` | `0.75` | drop output with this 3-gram overlap vs context (leaks score 1.00, real speech ≤0.50) |
 | `CAPTURE_AUDIO` | `false` | save received utterances to `CAPTURE_DIR` for testing |
 | `CAPTURE_DIR` | `captures` | where captures are written |
-| `CAPTURE_MAX_MB` | `2048` | stop capturing once the directory exceeds this |
+| `CAPTURE_MAX_MB` | `20480` | stop saving utterance WAVs past this; raw stream always saved |
+| `SPEECH_GATE` | `true` | VAD-ratio skip + language probe + repeat collapse even without a context |
+| `LLAMA_WATCHDOG_S` | `10` | interval for checking/restarting crashed llama-server children |
 | `AUDIO_TARGET_RMS` | `0.08` | normalize input to this RMS; `0` disables |
 | `AUDIO_MAX_GAIN` | `20.0` | cap on auto-gain |
 | `STREAM_PARTIAL_EVERY_S` | `1.5` | seconds between streaming partials |

@@ -167,7 +167,9 @@ CONTEXT_TAG_END = "[ASR_CONTEXT_END]"
 # what the browser actually sent.
 CAPTURE_AUDIO = get_env_bool("CAPTURE_AUDIO", "false")
 CAPTURE_DIR = os.getenv("CAPTURE_DIR", "captures")
-CAPTURE_MAX_MB = float(os.getenv("CAPTURE_MAX_MB", "2048"))
+# Applies to per-utterance WAVs only. The raw session stream is always written:
+# at 2048 MB the cap once silently discarded a whole 40-min meeting recording.
+CAPTURE_MAX_MB = float(os.getenv("CAPTURE_MAX_MB", "20480"))
 
 # Auto-gain. Quiet room recordings are the dominant cause of both mis-decoding and
 # context regurgitation; normalizing before inference fixes far more than any
@@ -181,6 +183,13 @@ CONTEXT_GUARD_PROBE_RATIO = float(os.getenv("CONTEXT_GUARD_PROBE_RATIO", "0.15")
 # Measured on real leaks vs real speech: regurgitated lines score 1.00, while
 # genuine speech quoting a slide term tops out around 0.50. 0.75 separates them.
 CONTEXT_GUARD_OVERLAP = float(os.getenv("CONTEXT_GUARD_OVERLAP", "0.75"))
+# The VAD-ratio skip and the language probe above, plus a repetition-loop
+# collapse, applied even with *no* context. vad_split() sends a buffer whole
+# when it finds no speech, and on room noise the model invents text: a meeting
+# opened with 9 min of "The first is the first of the three." x8, song lyrics
+# and "oh, oh, oh..." loops. Over 2829 captured utterances, every one below the
+# 0.05 ratio was a hallucination ("嗯。" in English lectures).
+SPEECH_GATE = get_env_bool("SPEECH_GATE", "true")
 
 # -----------------------------
 # App state
@@ -268,34 +277,37 @@ def _capture_dir_size_mb(path: str) -> float:
     return total / (1024 * 1024)
 
 
-def save_capture_pcm(session: str, pcm: np.ndarray, meta: dict) -> None:
+def save_capture_pcm(session: str, pcm: np.ndarray, meta: dict) -> bool:
     """Write already-int16 PCM verbatim (used for the raw session stream)."""
-    _write_capture(session, 0, pcm, meta)
+    return _write_capture(session, 0, pcm, meta)
 
 
-def save_capture(session: str, index: int, audio_f32: np.ndarray, meta: dict) -> None:
+def save_capture(session: str, index: int, audio_f32: np.ndarray, meta: dict) -> bool:
     """Persist one utterance as 16-bit WAV plus a JSONL metadata line.
 
     Best-effort: capture must never break a live lecture, so every failure is
     logged and swallowed. Called with the raw (pre-gain) audio.
     """
     if audio_f32.size == 0:
-        return
-    _write_capture(session, index, (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16), meta)
+        return False
+    return _write_capture(session, index, (np.clip(audio_f32, -1.0, 1.0) * 32767.0).astype(np.int16), meta)
 
 
-def _write_capture(session: str, index: int, pcm: np.ndarray, meta: dict) -> None:
-    """Write one WAV + JSONL row. Best-effort: capture must never break a live
-    lecture, so every failure is logged and swallowed."""
+def _write_capture(session: str, index: int, pcm: np.ndarray, meta: dict) -> bool:
+    """Write one WAV + JSONL row; returns whether it was saved. Best-effort:
+    capture must never break a live lecture, so every failure is logged and
+    swallowed."""
     if not CAPTURE_AUDIO or pcm.size == 0:
-        return
+        return False
     try:
-        base = os.path.join(CAPTURE_DIR, session)
-        os.makedirs(base, exist_ok=True)
-        if _capture_dir_size_mb(CAPTURE_DIR) > CAPTURE_MAX_MB:
+        # The raw stream (index 0) is the one file that cannot be rebuilt from
+        # anything else, so the cap only throttles per-utterance WAVs.
+        if index != 0 and _capture_dir_size_mb(CAPTURE_DIR) > CAPTURE_MAX_MB:
             logger.warning("capture: %s over CAPTURE_MAX_MB (%.0f MB), skipping",
                            CAPTURE_DIR, CAPTURE_MAX_MB)
-            return
+            return False
+        base = os.path.join(CAPTURE_DIR, session)
+        os.makedirs(base, exist_ok=True)
         # index 0 is the continuous raw stream for the whole recording; 1+ are
         # the individual utterances the VAD produced.
         name = (f"{int(time.time() * 1000)}_RAW" if index == 0
@@ -308,11 +320,39 @@ def _write_capture(session: str, index: int, pcm: np.ndarray, meta: dict) -> Non
         rec = {"file": name + ".wav", "seconds": round(pcm.size / STREAM_EXPECT_SR, 2), **meta}
         with open(os.path.join(base, "transcript.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
     except Exception:
         # Still non-fatal, but log the traceback: a silently swallowed NameError
         # here once cost a whole session's transcripts while the WAVs kept
         # appearing, which made the failure look like it wasn't happening.
         logger.exception("capture failed")
+        return False
+
+
+_capture_status_cache: Tuple[float, dict] = (0.0, {})
+
+
+def capture_status() -> dict:
+    """Capture state for /health, so the UI can warn *before* a recording starts
+    rather than the operator finding an empty directory afterwards. Directory
+    size is cached for 30 s since the browser polls /health."""
+    global _capture_status_cache
+    if not CAPTURE_AUDIO:
+        return {"enabled": False}
+    ts, cached = _capture_status_cache
+    if time.time() - ts > 30:
+        used = _capture_dir_size_mb(CAPTURE_DIR)
+        free = shutil.disk_usage(CAPTURE_DIR if os.path.isdir(CAPTURE_DIR) else ".").free / 2**20
+        cached = {
+            "enabled": True,
+            "dir_mb": round(used),
+            "max_mb": round(CAPTURE_MAX_MB),
+            "disk_free_mb": round(free),
+            # Utterance WAVs stop at the cap; the raw stream still saves.
+            "utterances_ok": used < CAPTURE_MAX_MB,
+        }
+        _capture_status_cache = (time.time(), cached)
+    return cached
 
 
 def normalize_gain(audio_f32: np.ndarray, target_rms: float = 0.0) -> np.ndarray:
@@ -509,7 +549,9 @@ async def _probe_language(audio_f32: np.ndarray, context: str) -> Optional[str]:
             resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"]["content"]
     except Exception:
-        return None  # fail open
+        # Fail open: None means "no speech" to the caller, which would drop the
+        # segment just because the probe request itself failed.
+        return "unknown"
     _, lang = split_asr_output(raw)
     return lang
 
@@ -677,16 +719,17 @@ async def llama_transcribe(audio_f32: np.ndarray, language: Optional[str], conte
 
     audio_f32 = normalize_gain(audio_f32)
 
-    # Context-leak guard: only relevant when a vocabulary context is in play.
-    if CONTEXT_GUARD and context:
+    # Non-speech guard. With a context, silence regurgitates the context; without
+    # one, the model still invents text on room noise (see SPEECH_GATE).
+    if SPEECH_GATE or (CONTEXT_GUARD and context):
         ratio = await asyncio.to_thread(speech_ratio, audio_f32)
         if ratio < CONTEXT_GUARD_VAD_RATIO:
-            logger.debug("context guard: no speech (vad ratio %.3f)", ratio)
+            logger.debug("speech gate: no speech (vad ratio %.3f)", ratio)
             return "", language
         if ratio < CONTEXT_GUARD_PROBE_RATIO:
             # Borderline: let the model itself decide before forcing a language.
             if await _probe_language(audio_f32, context) is None:
-                logger.debug("context guard: model reported no speech")
+                logger.debug("speech gate: model reported no speech")
                 return "", language
 
     body = _asr_request_body(audio_f32, language, context)
@@ -708,6 +751,9 @@ async def llama_transcribe(audio_f32: np.ndarray, language: Optional[str], conte
         if cleaned != text:
             logger.debug("context guard: scrubbed leaked context from output")
         text = cleaned
+    elif SPEECH_GATE and text:
+        # Keep up to two repeats: "yes, yes" is speech, "oh, oh, oh, ..." x50 is a loop.
+        text = collapse_repeats(text, max_rep=2)
 
     # With a prefill the model echoes the language we forced; report that.
     return text, (language or detected)
@@ -813,6 +859,32 @@ def _check_modality(port: int, key: str, tag: str) -> bool:
         return False
 
 
+def _spawn_asr() -> Tuple[subprocess.Popen, bool]:
+    proc = _start_llama_server(
+        _cli.asr_model, _cli.asr_mmproj, ASR_INTERNAL_PORT,
+        ASR_DEVICE, ASR_CTX_SIZE, ASR_NGL, ASR_PARALLEL, "ASR",
+        hf_repo=_cli.asr_hf, sleep_idle_s=ASR_SLEEP_IDLE_S,
+    )
+    ok = _wait_ready(ASR_INTERNAL_PORT, proc, "ASR") and _check_modality(ASR_INTERNAL_PORT, "audio", "ASR")
+    return proc, ok
+
+
+def _spawn_vl() -> Tuple[subprocess.Popen, bool]:
+    proc = _start_llama_server(
+        VL_MODEL_NAME, _cli.vl_mmproj, VL_PORT,
+        VL_DEVICE, VL_CTX_SIZE, VL_NGL, 1, "VL",
+        hf_repo=_cli.vl_hf, sleep_idle_s=VL_SLEEP_IDLE_S,
+    )
+    ok = _wait_ready(VL_PORT, proc, "VL") and _check_modality(VL_PORT, "vision", "VL")
+    return proc, ok
+
+
+# key in `models` -> (tag, spawn function), for the watchdog.
+_LLAMA_CHILDREN = {"_asr_proc": ("ASR", _spawn_asr), "_vl_proc": ("VL", _spawn_vl)}
+llama_restarts = {"ASR": 0, "VL": 0}
+LLAMA_WATCHDOG_S = float(os.getenv("LLAMA_WATCHDOG_S", "10"))
+
+
 def load_models():
     """Start llama-server subprocesses and wait for them to become ready."""
     global model_status
@@ -820,16 +892,9 @@ def load_models():
     if get_env_bool("ENABLE_ASR_MODEL", "true"):
         try:
             _check_llama_server()
-            proc = _start_llama_server(
-                _cli.asr_model, _cli.asr_mmproj, ASR_INTERNAL_PORT,
-                ASR_DEVICE, ASR_CTX_SIZE, ASR_NGL, ASR_PARALLEL, "ASR",
-                hf_repo=_cli.asr_hf, sleep_idle_s=ASR_SLEEP_IDLE_S,
-            )
+            proc, ok = _spawn_asr()
             models["_asr_proc"] = proc
-            if not _wait_ready(ASR_INTERNAL_PORT, proc, "ASR"):
-                model_status = "failed"
-                return
-            if not _check_modality(ASR_INTERNAL_PORT, "audio", "ASR"):
+            if not ok:
                 model_status = "failed"
                 return
             models["asr"] = True
@@ -842,13 +907,9 @@ def load_models():
     if VL_MODEL_NAME:
         try:
             _check_llama_server()
-            proc = _start_llama_server(
-                VL_MODEL_NAME, _cli.vl_mmproj, VL_PORT,
-                VL_DEVICE, VL_CTX_SIZE, VL_NGL, 1, "VL",
-                hf_repo=_cli.vl_hf, sleep_idle_s=VL_SLEEP_IDLE_S,
-            )
+            proc, ok = _spawn_vl()
             models["_vl_proc"] = proc
-            if _wait_ready(VL_PORT, proc, "VL") and _check_modality(VL_PORT, "vision", "VL"):
+            if ok:
                 logger.info(f"VL llama-server ready on port {VL_PORT}")
             else:
                 logger.error("VL llama-server failed to start; continuing without it.")
@@ -861,6 +922,45 @@ def load_models():
     model_status = "ready"
 
 
+async def llama_watchdog():
+    """Restart a llama-server child that exits after a successful startup.
+
+    The main process does not die with its child, so systemd's Restart=always
+    never fires: a VL crash mid-meeting (CUDA "illegal instruction" in
+    mul_mat_q) once left every translation failing with connection-refused for
+    the rest of the session. Only children that came up once are supervised —
+    a model that never started is a config problem, not a crash. Retries back
+    off up to 5 min so a persistently failing model does not spin the GPU.
+    """
+    backoff = {key: LLAMA_WATCHDOG_S for key in _LLAMA_CHILDREN}
+    next_try = {key: 0.0 for key in _LLAMA_CHILDREN}
+    while True:
+        await asyncio.sleep(LLAMA_WATCHDOG_S)
+        for key, (tag, spawn) in _LLAMA_CHILDREN.items():
+            proc = models.get(key)
+            if proc is None or proc.poll() is None or time.time() < next_try[key]:
+                continue
+            logger.error("%s llama-server exited (code %s); restarting", tag, proc.returncode)
+            llama_restarts[tag] += 1
+            try:
+                new, ok = await asyncio.to_thread(spawn)
+            except Exception:
+                logger.exception("%s llama-server restart failed", tag)
+                ok, new = False, None
+            if ok:
+                models[key] = new
+                backoff[key] = LLAMA_WATCHDOG_S
+                logger.info("%s llama-server restarted", tag)
+                continue
+            if new is not None:
+                if new.poll() is None:
+                    new.terminate()  # up but not ready/missing modality
+                    await asyncio.to_thread(new.wait)
+                models[key] = new    # dead; retried on a later tick
+            next_try[key] = time.time() + backoff[key]
+            backoff[key] = min(backoff[key] * 2, 300)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Starting up Qwen3-ASR Server (llama.cpp backend)...")
@@ -871,9 +971,11 @@ async def lifespan(app: FastAPI):
 
     await asyncio.to_thread(load_models)
     model_ready_event.set()
+    watchdog = asyncio.create_task(llama_watchdog())
     try:
         yield
     finally:
+        watchdog.cancel()
         for key, tag in (("_vl_proc", "VL"), ("_asr_proc", "ASR")):
             proc = models.pop(key, None)
             if proc is not None:
@@ -912,6 +1014,8 @@ async def health():
         "status": model_status,
         "backend": "llama.cpp",
         "capture_audio": CAPTURE_AUDIO,
+        "capture": await asyncio.to_thread(capture_status),
+        "llama_restarts": dict(llama_restarts),
         "limits": {
             "max_concurrent_decode": MAX_CONCURRENT_DECODE,
             "max_concurrent_infer": MAX_CONCURRENT_INFER,
@@ -951,10 +1055,16 @@ async def capture_raw(request: Request, session: str = Query("session")):
     name = re.sub(r"[^\w.-]", "_", session)[:64].strip("_") or "session"
     # Written straight through as int16: a float round-trip costs a bit of
     # precision for no benefit, and this file is meant to be a faithful fixture.
-    await asyncio.to_thread(save_capture_pcm, name, pcm,
-                            {"kind": "raw_session", "text": "", "language": None})
-    logger.info("capture: stored raw session %s (%.1f s)", name, pcm.size / STREAM_EXPECT_SR)
-    return {"saved": True, "seconds": round(pcm.size / STREAM_EXPECT_SR, 1)}
+    saved = await asyncio.to_thread(save_capture_pcm, name, pcm,
+                                    {"kind": "raw_session", "text": "", "language": None})
+    secs = round(pcm.size / STREAM_EXPECT_SR, 1)
+    if not saved:
+        # Never report success here: a dropped upload once logged "stored" and the
+        # meeting's only recording was lost without anyone noticing.
+        logger.error("capture: raw session %s (%.1f s) NOT saved", name, secs)
+        return {"saved": False, "seconds": secs, "reason": "write failed, see server log"}
+    logger.info("capture: stored raw session %s (%.1f s)", name, secs)
+    return {"saved": True, "seconds": secs}
 
 
 @app.get("/vl/health")

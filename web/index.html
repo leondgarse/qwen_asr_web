@@ -1032,11 +1032,36 @@ async function rawUpload() {
     // than failing fast — which arrived server-side as ClientDisconnect and lost
     // the capture. A real session is tens of MB, so keepalive could never have
     // carried it anyway; the page is instead held open by _rawUploading above.
-    await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/octet-stream'},
-                      body: pcm.buffer});
+    const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/octet-stream'},
+                                body: pcm.buffer});
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok || !res.saved) throw new Error(res.reason || res.detail || `HTTP ${r.status}`);
     console.log(`[capture] uploaded raw session (${secs}s)`);
-  } catch (e) { console.warn('[capture] raw upload failed', e); }
+  } catch (e) {
+    // This buffer is the only copy of the recording — the server once dropped a
+    // 40-min meeting while reporting success. Keep it locally instead.
+    console.warn('[capture] raw upload failed, saving locally', e);
+    if (isCaptureDisabled(e)) return;
+    downloadWav(pcm, `${name.replace(/[^\w.-]+/g, '_')}_RAW.wav`);
+    alert(`Server did not save the recording (${e.message}).\nIt was downloaded to this computer instead.`);
+  }
   finally { _rawUploading = false; setRecStatus('Idle'); }
+}
+// Capture off on the server is not a failure — nothing to rescue.
+function isCaptureDisabled(e) { return /capture disabled/.test(e.message); }
+function downloadWav(pcm, filename) {
+  const h = new DataView(new ArrayBuffer(44));
+  const str = (o, s) => [...s].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); h.setUint32(4, 36 + pcm.byteLength, true); str(8, 'WAVEfmt ');
+  h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true);
+  h.setUint32(24, 16000, true); h.setUint32(28, 32000, true);
+  h.setUint16(32, 2, true); h.setUint16(34, 16, true);
+  str(36, 'data'); h.setUint32(40, pcm.byteLength, true);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([h, pcm], {type: 'audio/wav'}));
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 function vadProfile() { return VAD_PROFILES[document.getElementById('audio-src-select').value] || VAD_PROFILES.mic; }
 function SILENCE_TRIGGER()  { return vadProfile().silenceTrigger; }
@@ -1828,7 +1853,12 @@ async function startRecording() {
   try {
     const h = await (await fetch(`${asrHttpUrl()}/health`)).json();
     captureEnabled = !!h.capture_audio;
-    console.log('[capture] server capture_audio =', captureEnabled);
+    console.log('[capture] server capture_audio =', captureEnabled, h.capture);
+    const c = h.capture || {};
+    if (captureEnabled && c.utterances_ok === false)
+      console.warn(`[capture] ${c.dir_mb}/${c.max_mb} MB: utterance WAVs will be skipped (raw stream still saved)`);
+    if (captureEnabled && c.disk_free_mb < 2048)
+      alert(`ASR server disk nearly full (${c.disk_free_mb} MB free) — this recording may not be saved.`);
   } catch (e) {
     console.warn('[capture] /health probe failed, buffering anyway:', e);
   }
