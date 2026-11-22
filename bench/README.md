@@ -1,0 +1,153 @@
+# Accuracy benchmark
+
+`asr_bench.py` sends audio to a running server's `POST /transcribe` and scores what comes back.
+It replaces the one-off comparisons under `ground_truth/` (one sentence against Snapsight, three
+lectures against Plaud) with sets that have human-checked references, plus the two local
+recordings that matter most.
+
+```bash
+uv run bench/asr_bench.py fetch                      # ~1 GB into bench/data/ (gitignored), plus streamed samples
+uv run bench/asr_bench.py run --tag mytag --url http://127.0.0.1:9002
+uv run bench/asr_bench.py score --tag mytag --vs 20261122 --worst 5
+```
+
+`uv` reads the dependencies from the script header, so nothing is installed into the server's
+environment. Run against a second server instance on another GPU (see "Test server" below) rather
+than the live one: a full pass is ~2 hours of requests. `run` resumes where it stopped.
+
+## Sets
+
+| Set              | Items | Audio   | Reference            | What it is                                                              |
+|------------------|-------|---------|----------------------|-------------------------------------------------------------------------|
+| `libri_clean`    | 300   | 39 min  | human                | LibriSpeech test-clean, read audiobooks; 100-word biasing lists          |
+| `libri_other`    | 300   | 33 min  | human                | LibriSpeech test-other, harder speakers; same lists                      |
+| `ami`            | 300   | 12 min  | human                | AMI meetings, headset mics, spontaneous English                          |
+| `earnings22`     | 300   | 18 min  | human                | earnings calls, accented English, company and finance terms              |
+| `voxpopuli`      | 300   | 17 min  | human                | European Parliament, mostly non-native English                           |
+| `aishell1`       | 300   | 26 min  | human                | AISHELL-1 test, read Mandarin                                            |
+| `ascend`         | 400   | 27 min  | human                | ASCEND test, spontaneous Chinese-English code-switching (all mixed lines first) |
+| `ctx_zh`         | 200   | 165 min | text the audio was made from | ContextASR-Bench Speech, Mandarin, entity-dense, with entity lists; synthetic speech |
+| `ctx_en`         | 200   | 155 min | same                 | the same, English                                                        |
+| `ctx_zh_dialog`  | 19    | 51 min  | same                 | ContextASR-Bench Dialogue, ~3 min multi-speaker Mandarin conversations   |
+| `noise`          | 60    | 8 min   | empty                | near-silence, white/pink/brown noise, mains hum, clicks, 2-15 s          |
+| `lecture_0819`   | 1     | 10 min  | human-checked        | a real lecture recorded in class (local only)                            |
+| `lectures_plaud` | 3     | 133 min | Plaud (another ASR)  | three full real lectures, ~45 min each (local only)                      |
+
+Samples are fixed (seed 0). The ContextASR-Bench tars are streamed once and only the sampled files
+are kept; the Dialogue sample came from its last, smallest tar, which held 19 of them.
+
+`lecture_0819` and `lectures_plaud` are read from `ground_truth/` and only exist on this machine
+(course material, not in git). Their audio is sent whole, one request per file, so the server's own
+segmentation (`transcribe_utterance()`) is part of what is measured. Everything else is one
+utterance per request.
+
+## Modes
+
+Each item is sent up to three times:
+
+| Mode       | `context` sent                                                                 | Answers                                       |
+|------------|--------------------------------------------------------------------------------|-----------------------------------------------|
+| `none`     | nothing                                                                         | plain accuracy                                |
+| `ctx`      | the item's own list: LibriSpeech's 100-word biasing list (the rare words in the sentence plus distractors), or ContextASR-Bench's entity list | does a list fix names and terms               |
+| `distract` | three entity lists from other ContextASR-Bench items (~150-300 characters, the size the meeting assistant sends), none of it in the audio | does an unrelated list hurt or leak           |
+
+## Metrics
+
+- **Error %**: WER for English (Whisper's English normaliser on both sides: case, punctuation,
+  contractions, spelled-out numbers). CER for Chinese (simplified, punctuation dropped, free-standing
+  digits written as Chinese numerals as the references do: 40% -> 百分之四十; digits inside a term such
+  as BM25 are kept). MER for ASCEND's mixed lines: each Chinese character and each English word is
+  one token.
+- **B-WER / U-WER** (LibriSpeech only, as in Le et al. 2021): error on the rare words that are in the
+  biasing list, and on all other words. Insertions count towards B-WER when the inserted word is a
+  rare word.
+- **Terms right** (ContextASR-Bench, `ctx`): entities that occur in the reference and appear verbatim
+  (after normalisation) in the output.
+- **List words inserted**: terms from the sent list that are in the output but not in the reference.
+  This is the leak the context guard exists for.
+- **noise**: the reference is empty; `Error %` is the share of clips that produced any text, and
+  "List words inserted" counts clips whose text contains a list term.
+- **Speed**: audio seconds per wall-clock second over the whole pass (one inference at a time,
+  `MAX_CONCURRENT_INFER=1`).
+
+## Results
+
+Run `20261122c` (server with the guard changes below; `TRANSCRIBE_CONTEXT_MAX=2000`, no language
+sent). Full table, with timings: `runs/20261122c/summary.md`.
+
+```markdown
+| Set              | Metric | No list | Own list | Unrelated list | Notes                                                      |
+|------------------|--------|---------|----------|----------------|------------------------------------------------------------|
+| libri_clean      | WER    | 1.4     | 1.3      | 1.5            | rare words (B-WER) 6.4 -> 4.4 with the list                |
+| libri_other      | WER    | 3.5     | 3.2      | 3.9            | rare words 15.5 -> 11.7                                    |
+| ami              | WER    | 12.2    | -        | 12.3           |                                                            |
+| earnings22       | WER    | 11.4    | -        | 12.5           |                                                            |
+| voxpopuli        | WER    | 5.8     | -        | 5.5            |                                                            |
+| aishell1         | CER    | 3.2     | -        | 3.3            |                                                            |
+| ascend           | MER    | 10.2    | -        | 11.6           | the list tips some mixed lines into English translation    |
+| ctx_zh           | CER    | 2.1     | 1.4      | 2.3            | entities right 81% -> 97%                                  |
+| ctx_en           | WER    | 7.5     | 5.6      | 7.0            | entities right 73% -> 86%                                  |
+| ctx_zh_dialog    | CER    | 2.4     | 1.4      | 2.5            | entities right 79% -> 97%                                  |
+| noise            | output | 0 of 60 | -        | 0 of 60        | no text, no list words                                     |
+| lecture_0819     | WER    | 11.7    | -        | 13.5           |                                                            |
+| lectures_plaud   | WER    | 64.1    | -        | 61.6           | segmentation loses most of one lecture, see below          |
+```
+
+What this says:
+
+- **A list of the right names works.** It fixes most misheard names and terms (81% -> 97% of entities
+  in Mandarin, 73% -> 86% in English, rare-word error on LibriSpeech down by a quarter to a third), and
+  in 1,019 items sent their own list it put no list word into the output that the speaker had not said.
+- **An unrelated list costs 0-2 points**, most on hard audio (the real lecture +1.8, earnings calls
+  +1.1) and on code-switched speech (ASCEND +1.4, where a few mixed lines come out translated into
+  English). Send the meeting's own names, not a generic glossary. Setting the language avoids the
+  translation; ASCEND has no single language to set.
+- **No leaks on noise**: 60 clips of silence, noise and hum, with and without a list, produced no text.
+- With an unrelated list, the model 5 times wrote a list term where the speaker said something close
+  to it (a near-miss pulled to the list's spelling, not a recital).
+- **Speed**: 15-30x real time on one Quadro RTX 8000, one request at a time.
+- **`lectures_plaud` is a segmentation problem, not a recognition one.** On `08_25_3` Silero marks only
+  26% of the 44 minutes as speech (32% even at threshold 0.2; the other files 67-93%), so three
+  quarters of that lecture is never decoded. Gain does not help (its peaks are already loud). The live
+  mic path segments differently and is not measured here. Without a language set the output also drifts
+  into Cantonese and Dutch on unclear stretches.
+
+### What the benchmark changed in the context guard
+
+The first run (`runs/20261122/`) found three problems in `scrub_context()`, all fixed in `server.py`:
+
+| Problem                                                                                   | Measured                                  | Fix                                                         | After        |
+|-------------------------------------------------------------------------------------------|-------------------------------------------|-------------------------------------------------------------|--------------|
+| With any list, every doubled phrase was collapsed: real "I'm I'm", "it's not, it's not" lost | AMI 12.2 -> 13.9 with an unrelated list    | `collapse_repeats(max_rep=2, context=...)`: one copy only when the repeated phrase is a list term | AMI 12.3     |
+| The model sometimes recites the list *in place of* the rest of the sentence; the guard removed the recital but the speech was gone | 1 of 200 `ctx_zh` items (and one live meeting chunk) | `CONTEXT_RETRY`: when the guard cut something and text is left, decode again without the list and keep that if it is clearly longer | `ctx_zh` 1.7 -> 1.4 |
+| A recital whose last term came out mangled ("Basel I framework" for "Basel I I I framework") stopped the edge trim at the first word, so a 10-term recital stayed in | 1 of 200 `ctx_en` items | `_cut_recitals()`: a run of 3+ list terms separated by , 、 or ; is cut wherever it sits (to the end of the line when at most 4 tokens follow; a run of 4+ mid-line on its own) | `ctx_en` 7.4 -> 7.0 |
+
+The retry costs one extra decode, only on segments where the guard fired. On 3 recorded meetings
+(1,817 chunks, mostly Chinese) the new guard kept every line the previous one kept and recovered the
+chunk whose second half had been replaced by a recital; CER against the reviewed transcript went
+18.2% -> 18.0%.
+
+Known gap: the English edge trim works on trigrams and stops two words short, so a recital the
+model writes *without* separators ("... Alice Tan Bob Lim Alice Tan Bob Lim") comes out as "...
+Alice Tan Bob Lim Alice Tan". With commas, as the model nearly always writes a list, `_cut_recitals()`
+removes it whole.
+
+## Test server
+
+```bash
+CUDA_VISIBLE_DEVICES=0 CAPTURE_AUDIO=false ASR_INTERNAL_PORT=9013 VL_PORT=9014 TRANSCRIBE_CONTEXT_MAX=2000 \
+    python server.py --port 9012
+```
+
+`TRANSCRIBE_CONTEXT_MAX=2000` because LibriSpeech's 100-word lists are ~1000 characters (median 992,
+longest 1121) and the default cap of 1000 would cut some of them; every other list is far shorter.
+
+## Files
+
+| Path                              | What                                                        | In git |
+|-----------------------------------|-------------------------------------------------------------|--------|
+| `bench/asr_bench.py`              | fetch, run, score                                           | yes    |
+| `bench/data/<set>/manifest.jsonl` | one line per item: audio path, reference, list              | no     |
+| `bench/data/_pools.json`          | distractor lists                                            | no     |
+| `bench/runs/<tag>/<set>.<mode>.jsonl` | one line per item: output, seconds, the list sent       | no     |
+| `bench/runs/<tag>/summary.md`     | the table above for that run                                | yes    |

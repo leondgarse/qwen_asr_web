@@ -183,6 +183,9 @@ CONTEXT_GUARD_PROBE_RATIO = float(os.getenv("CONTEXT_GUARD_PROBE_RATIO", "0.15")
 # Measured on real leaks vs real speech: regurgitated lines score 1.00, while
 # genuine speech quoting a slide term tops out around 0.50. 0.75 separates them.
 CONTEXT_GUARD_OVERLAP = float(os.getenv("CONTEXT_GUARD_OVERLAP", "0.75"))
+# After the guard cuts a recital out of a line, decode it again without the context and
+# keep that if it holds clearly more words (the recital replaced speech). See llama_transcribe().
+CONTEXT_RETRY = get_env_bool("CONTEXT_RETRY", "true")
 # The VAD-ratio skip and the language probe above, plus a repetition-loop
 # collapse, applied even with *no* context. vad_split() sends a buffer whole
 # when it finds no speech, and on room noise the model invents text: a meeting
@@ -477,13 +480,26 @@ def _bare(word: str) -> str:
     return "".join(_words(word))
 
 
-def collapse_repeats(text: str, max_rep: int = 1) -> str:
+def collapse_repeats(text: str, max_rep: int = 1, context: str = "") -> str:
     """Collapse a phrase repeated back-to-back ("X. X. X." -> "X.").
 
     Repetition loops are the classic ASR hallucination on unclear audio, and are
     how leaked context usually arrives. Comparison ignores punctuation because
     the model varies it between repeats.
+
+    With `context`, a phrase that is part of the context is cut to one copy whatever
+    max_rep says ("Alice, Bob, Alice, Bob" is a leak). Collapsing every doubled phrase
+    to one also removed real disfluencies ("I'm I'm pretty much there"): on AMI that
+    was most of the 1.7-point WER cost of sending an unrelated list (bench/README.md).
     """
+    ctx = f" {' '.join(_words(context))} " if context else ""
+
+    def is_ctx(phrase: List[str]) -> bool:
+        tk = _words(" ".join(phrase))
+        if not ctx or not tk or (len(tk) == 1 and not tk[0].isascii()):
+            return False   # a lone CJK character ("对 对") is in some term far too often
+        return f" {' '.join(tk)} " in ctx
+
     w = text.split()
     for plen in range(1, 8):
         out: List[str] = []
@@ -493,7 +509,8 @@ def collapse_repeats(text: str, max_rep: int = 1) -> str:
             run = 1
             while any(head) and head == [_bare(x) for x in w[i + run * plen:i + (run + 1) * plen]]:
                 run += 1
-            out += w[i:i + plen * min(run, max_rep)] if run > 1 else w[i:i + plen]
+            keep = 1 if run > 1 and is_ctx(w[i:i + plen]) else max_rep
+            out += w[i:i + plen * min(run, keep)] if run > 1 else w[i:i + plen]
             i += plen * run
         w = out
     return " ".join(w)
@@ -527,9 +544,11 @@ def scrub_context(text: str, context: str, n: int = 3) -> str:
     """
     if not context or not text:
         return text
-    collapsed = collapse_repeats(text)
+    collapsed = collapse_repeats(text, max_rep=2, context=context)
     looped = collapsed != text
-    text = collapsed
+    text = _cut_recitals(collapsed, context)
+    if not text:
+        return ""
 
     if any(len(t) == 1 and not t.isascii() for t in _words(text)):
         # Lines with CJK: cut a recited run of terms off the edges first, then
@@ -569,6 +588,63 @@ def scrub_context(text: str, context: str, n: int = 3) -> str:
             lo = sp[k][1] if k < len(toks) else hi
 
     return text[lo:hi].strip() if lo < hi else ""
+
+
+_SEP = re.compile(r"[,，、;；]")
+
+
+def _cut_recitals(text: str, context: str, min_run: int = 3, min_mid: int = 4, slack: int = 4) -> str:
+    """Cut a recited run of context terms wherever it sits in the line.
+
+    The edge trims below work back from the line's end, so a recital whose last
+    term came out mangled ("..., H K M A, P B O C's e C N Y, Basel I framework,"
+    for "Basel I I I framework") stopped them at the first word and the whole list
+    stayed in. A run of `min_run`+ terms joined only by punctuation is cut from its
+    first term to the end of the line when no more than `slack` tokens follow it;
+    elsewhere a run of `min_mid`+ terms is cut out on its own. Terms in a run must be
+    separated by , 、 or ; as the list is: real speech names terms with words between
+    them ("MiniCPM and DocOwl"), and rare single words can sit side by side in a
+    sentence (LibriSpeech's lists cut "pecuniary decency" without this rule).
+    llama_transcribe() re-decodes without context when this removes real speech.
+    """
+    terms = sorted({tuple(w) for w in (_words(x) for x in re.split(r"[,，;；、\n]+", context)) if w},
+                   key=len, reverse=True)
+    sp = _spans(text)
+    toks = [t for t, _, _ in sp]
+    runs, i = [], 0
+    while i < len(toks):
+        j, k = i, 0
+        def at(x: int):
+            return next((t for t in terms if tuple(toks[x:x + len(t)]) == t), None)
+
+        while True:
+            hit = at(j)
+            if not hit or (k and not _SEP.search(text[sp[j - 1][2]:sp[j][1]])):
+                break   # a recital separates its terms: "MiniCPM, DocOwl", never "MiniCPM DocOwl"
+            j += len(hit)
+            k += 1
+        if k:
+            runs.append((i, j, k))
+            i = j
+        else:
+            i += 1
+    cut = []
+    for a, b, k in runs:
+        if k >= min_run and len(toks) - b <= slack:
+            cut.append((a, len(toks)))
+            break
+        if k >= min_mid:
+            cut.append((a, b))
+    if not cut:
+        return text
+    out, pos = [], 0
+    for a, b in cut:
+        out.append(text[pos:sp[a][1]])
+        pos = sp[b - 1][2] if b < len(toks) else len(text)
+        while b < len(toks) and pos < len(text) and not text[pos].isspace() and not _TOKEN.match(text, pos):
+            pos += 1   # the cut run's trailing comma
+    out.append(text[pos:])
+    return re.sub(r"\s{2,}", " ", "".join(out)).strip(" ,，;；、")
 
 
 def _trim_terms(text: str, sp: List[Tuple[str, int, int]], context: str, looped: bool) -> str:
@@ -798,6 +874,18 @@ async def transcribe_utterance(audio_f32: np.ndarray, language: Optional[str], c
     return " ".join(texts).strip(), lang
 
 
+async def _decode(audio_f32: np.ndarray, language: Optional[str], context: str) -> Tuple[str, Optional[str]]:
+    import httpx
+
+    body = _asr_request_body(audio_f32, language, context)
+    url = f"http://localhost:{ASR_INTERNAL_PORT}/v1/chat/completions"
+    async with httpx.AsyncClient(timeout=600) as client:
+        resp = await client.post(url, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+    return split_asr_output(data["choices"][0]["message"]["content"])
+
+
 async def llama_transcribe(audio_f32: np.ndarray, language: Optional[str], context: str = "") -> Tuple[str, Optional[str]]:
     """Transcribe one audio array via the ASR llama-server."""
     import httpx
@@ -817,14 +905,7 @@ async def llama_transcribe(audio_f32: np.ndarray, language: Optional[str], conte
                 logger.debug("speech gate: model reported no speech")
                 return "", language
 
-    body = _asr_request_body(audio_f32, language, context)
-    url = f"http://localhost:{ASR_INTERNAL_PORT}/v1/chat/completions"
-    async with httpx.AsyncClient(timeout=600) as client:
-        resp = await client.post(url, json=body)
-        resp.raise_for_status()
-        data = resp.json()
-    raw = data["choices"][0]["message"]["content"]
-    text, detected = split_asr_output(raw)
+    text, detected = await _decode(audio_f32, language, context)
 
     # Final layer: scrub context regurgitation out of the decoded text.
     # This must handle leaks *appended to real speech* — the common form in
@@ -835,6 +916,17 @@ async def llama_transcribe(audio_f32: np.ndarray, language: Optional[str], conte
         cleaned = scrub_context(text, context)
         if cleaned != text:
             logger.debug("context guard: scrubbed leaked context from output")
+            if cleaned and CONTEXT_RETRY:
+                # The model can start reciting the list in place of the rest of the
+                # speech (a speaker says one listed name, the model writes the others).
+                # The guard removes the recital but cannot bring back what it replaced,
+                # so decode once more without the list and keep that when it holds
+                # clearly more. Costs one extra call, only when the guard fired.
+                plain, det2 = await _decode(audio_f32, language, "")
+                plain = collapse_repeats(plain, max_rep=2) if plain else plain
+                if len(_words(plain)) > 1.2 * len(_words(cleaned)) + 2:
+                    logger.debug("context guard: recital replaced speech; using the pass without context")
+                    cleaned, detected = plain, det2
         text = cleaned
     elif SPEECH_GATE and text:
         # Keep up to two repeats: "yes, yes" is speech, "oh, oh, oh, ..." x50 is a loop.

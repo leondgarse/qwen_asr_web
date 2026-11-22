@@ -58,3 +58,8 @@ ground_truth/*
 !ground_truth/vllm_streaming_test_README.md
 test_results/*
 !test_results/aimx_*
+
+# Benchmark (bench/): audio and per-item transcripts stay local; summaries are tracked
+bench/data/
+bench/runs/*/*.jsonl
+bench/logs/

@@ -65,6 +65,7 @@ require local files and fail with an explicit error instead. First run pulls ~2.
 | `client_mic.py` | Live microphone streaming client with VAD-based utterance detection |
 | `process_video.py` | Extract audio from video, start server, transcribe, save JSON |
 | `replay_capture.py` | Rebuild a `CAPTURE_AUDIO` session into a WAV + transcript; `--rerun` diffs current code against the live run |
+| `bench/asr_bench.py` | Accuracy benchmark: `fetch` public sets + local lectures, `run` against a server, `score` (WER/CER, B-WER, entity recall, list leaks); `bench/README.md` |
 | `Qwen/*.gguf` | GGUF weights — each model needs a decoder **and** a matching `mmproj-*` encoder |
 
 ## Web UI (`web/index.html`)
@@ -306,9 +307,15 @@ layers *prevent* the generation, verified 6/6 leaks blocked with 5/5 real speech
    replacement is punctuation-insensitive, collapses repetition loops first (`X. X. X.` shares
    its n-gram profile with a single `X`), drops the line if ≥`CONTEXT_GUARD_OVERLAP` of it is
    context, then trims context spans from the edges only — a term mid-sentence is usually the
-   lecturer genuinely saying it.
+   lecturer genuinely saying it. With a context, a doubled phrase is kept unless it is a list
+   term (real "I'm I'm"); `_cut_recitals()` cuts a run of 3+ list terms separated by , 、 ;
+   anywhere in the line; and when anything was cut, `CONTEXT_RETRY` decodes the segment again
+   without the context and keeps that if clearly longer (the model can recite the list *in
+   place of* the rest of the sentence). Lines with CJK trim edges by whole terms (`_trim_terms()`).
 
-Set `CONTEXT_GUARD=false` to disable.
+Set `CONTEXT_GUARD=false` to disable. Measure any change here with `bench/` (`bench/README.md`):
+its `ctx` and `distract` modes send a matching and an unrelated list to public sets with human
+references, plus no-speech clips.
 
 **Speech gate (`SPEECH_GATE`).** Layers 1-2 above, plus `collapse_repeats(max_rep=2)`, also
 run when *no* context is set. `vad_split()` sends a buffer whole when it finds no speech, and
@@ -353,6 +360,8 @@ each other, while bf16 is 2.2× slower and 1.9× the disk — Q8_0 is the better
 | `CONTEXT_GUARD_VAD_RATIO` | `0.05` | below this speech ratio, skip the request |
 | `CONTEXT_GUARD_PROBE_RATIO` | `0.15` | below this, run the language probe |
 | `CONTEXT_GUARD_OVERLAP` | `0.75` | drop output with this 3-gram overlap vs context (leaks score 1.00, real speech ≤0.50) |
+| `CONTEXT_RETRY` | `true` | after the guard cut something, decode again without context; keep it if clearly longer |
+| `TRANSCRIBE_CONTEXT_MAX` | `1000` | longest `context` accepted by `POST /transcribe` |
 | `CAPTURE_AUDIO` | `false` | save received utterances to `CAPTURE_DIR` for testing |
 | `CAPTURE_DIR` | `captures` | where captures are written |
 | `CAPTURE_MAX_MB` | `20480` | stop saving utterance WAVs past this; raw stream always saved |

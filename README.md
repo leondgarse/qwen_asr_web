@@ -87,6 +87,7 @@ Poll `GET /health` until `"status": "ready"` before sending requests.
 | `STREAM_VAD_BACKEND` | `silero` | `silero` or `webrtc` for server-side re-segmentation |
 | `CONTEXT_GUARD` | `true` | Prevent context regurgitation on non-speech segments |
 | `TRANSCRIBE_CONTEXT_MAX` | `1000` | Longest `context` accepted by `POST /transcribe`, in characters |
+| `CONTEXT_RETRY` | `true` | When the context guard cut something from a segment, decode it again without the context and keep that if clearly longer (the recital replaced speech) |
 | `VL_PORT` | `9004` | Internal port for VL subprocess |
 | `ASR_PORT` | `9002` | Default port; overridden by `--port` CLI arg |
 | `ASR_DEVICE` | `""` | GPU index for ASR model (overridden by `--asr-device`) |
@@ -361,12 +362,19 @@ the meeting assistant's 200-300 character list (21 Nov 2026):
 | Team meeting, 742 chunks             | Characters wrong | Names and terms right | Lines lost to the guard | Leaks shown |
 |--------------------------------------|------------------|-----------------------|-------------------------|-------------|
 | no context                           | 17.8%            | 45 of 110             | 0                       | 0           |
-| with the list                        | 18.2%            | 69 of 110             | 0                       | 0           |
+| with the list                        | 18.0%            | 69 of 110             | 0                       | 0           |
 
 The reference is a second pass that heard the audio with the same list. Costs seen with the list: the model
 slips into English a little more on mixed lines, and with no `language` given it translated 2 Chinese lines per
 meeting into English and returned nothing for 1-2 short real ones. Once, after someone said the list's first
-name, it recited the rest of the list after the real speech; the guard cut the list and kept the speech.
+name, it recited the rest of the list in place of the second half of the sentence; the guard cuts the recital
+and `CONTEXT_RETRY` decodes the segment again without the list, which brings the sentence back.
+
+**Accuracy benchmark**: `bench/` scores `/transcribe` on public sets with human references (LibriSpeech with
+its biasing lists, AMI, Earnings-22, VoxPopuli, AISHELL-1, ASCEND code-switching, ContextASR-Bench), no-speech
+clips and two local lecture recordings, each with no list, its own list and an unrelated list. A list of the
+right names takes entities right from 81% to 97% (Mandarin) and 73% to 86% (English) with no list words
+written that were not said; an unrelated list costs 0-2 points. See `bench/README.md`.
 
 The guard handles CJK since 21 Nov (one token per CJK character). Before, every Chinese leak scored 0.00, a
 Chinese line holding one English context term was dropped as a leak ("我们试了 RAG 和 BM25" was lost), and
@@ -374,6 +382,10 @@ Chinese line holding one English context term was dropped as a leak ("我们试�
 text between them. For lines with CJK, edges are trimmed by whole context terms (two or more in a row), so a
 sentence ending in one term keeps it. English results are unchanged (old and new code compared on 3,000 lecture
 lines with synthetic leaks, and 6,000 `collapse_repeats` calls).
+
+Since 22 Nov (found by `bench/`): with a context, a phrase said twice ("I'm I'm") is kept unless it is a list term
+(collapsing every double cost 1.7 WER points on AMI); a recited run of 3+ comma-separated list terms is cut
+wherever it sits in the line, not only at its edges (`_cut_recitals()`); and `CONTEXT_RETRY` above.
 
 ### `WS /transcribe-streaming`
 
