@@ -62,7 +62,7 @@ import numpy as np
 import psutil
 import soundfile as sf
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect
 
@@ -190,6 +190,11 @@ CONTEXT_GUARD_OVERLAP = float(os.getenv("CONTEXT_GUARD_OVERLAP", "0.75"))
 # and "oh, oh, oh..." loops. Over 2829 captured utterances, every one below the
 # 0.05 ratio was a hallucination ("嗯。" in English lectures).
 SPEECH_GATE = get_env_bool("SPEECH_GATE", "true")
+# /transcribe's optional context. Kept short on purpose: the model weighs the
+# first terms most, a long list makes recognition worse, and on audio it cannot
+# decode it falls back to reciting whatever the context holds (08_25_1: 175% WER
+# with slides as context, 72% without).
+TRANSCRIBE_CONTEXT_MAX = int(os.getenv("TRANSCRIBE_CONTEXT_MAX", "1000"))
 
 # -----------------------------
 # App state
@@ -441,11 +446,23 @@ def speech_ratio(audio_f32: np.ndarray) -> float:
     return speech / total if total else 0.0
 
 
+# A token is a run of ASCII letters/digits, or ONE CJK character (Chinese,
+# kana, hangul): those scripts put no spaces between words, so a whole Chinese
+# sentence would otherwise be one token, or none at all. Before this, every
+# Chinese leak scored 0.00 overlap and passed the guard untouched.
+_TOKEN = re.compile(r"[a-z0-9]+|[぀-ヿ㐀-䶿一-鿿豈-﫿가-힯]", re.I)
+
+
+def _spans(text: str) -> List[Tuple[str, int, int]]:
+    """(lowercase token, start, end) in the original text, for trimming by position."""
+    return [(m.group().lower(), m.start(), m.end()) for m in _TOKEN.finditer(text)]
+
+
 def _words(text: str) -> List[str]:
-    """Lowercase alphanumeric tokens. Punctuation is dropped, not kept attached:
+    """Lowercase tokens (see _TOKEN). Punctuation is dropped, not kept attached:
     the model writes "Consent Obligation." where a slide says "Consent
     Obligation", so any comparison that keeps punctuation misses the match."""
-    return re.sub(r"[^a-z0-9 ]", " ", text.lower()).split()
+    return [t for t, _, _ in _spans(text)]
 
 
 def _ngrams(tokens: List[str], n: int) -> set:
@@ -453,7 +470,11 @@ def _ngrams(tokens: List[str], n: int) -> set:
 
 
 def _bare(word: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", word.lower())
+    # Through _TOKEN, so CJK survives: stripping to [a-z0-9] made every Chinese
+    # stretch "", all equal to each other, and collapse_repeats() then cut the
+    # text between any two of them ("我把 cache 存下来，这样的话，这个 cache
+    # 里面会有它" -> "我把 cache 里面会有它").
+    return "".join(_words(word))
 
 
 def collapse_repeats(text: str, max_rep: int = 1) -> str:
@@ -470,7 +491,7 @@ def collapse_repeats(text: str, max_rep: int = 1) -> str:
         while i < len(w):
             head = [_bare(x) for x in w[i:i + plen]]
             run = 1
-            while head and head == [_bare(x) for x in w[i + run * plen:i + (run + 1) * plen]]:
+            while any(head) and head == [_bare(x) for x in w[i + run * plen:i + (run + 1) * plen]]:
                 run += 1
             out += w[i:i + plen * min(run, max_rep)] if run > 1 else w[i:i + plen]
             i += plen * run
@@ -484,7 +505,10 @@ def context_fraction(text: str, context: str, n: int = 3) -> float:
     if not t:
         return 0.0
     if len(t) < n:
-        return 1.0 if " ".join(t) in " ".join(_words(context)) else 0.0
+        # Whole tokens only: a substring test dropped a spoken "OK." whenever the
+        # context held a word like "book", and with one-character CJK tokens it
+        # would drop "对" because some term contains it.
+        return 1.0 if " ".join(t) in _ngrams(_words(context), len(t)) else 0.0
     g = _ngrams(t, n)
     return len(g & _ngrams(_words(context), n)) / len(g)
 
@@ -507,27 +531,88 @@ def scrub_context(text: str, context: str, n: int = 3) -> str:
     looped = collapsed != text
     text = collapsed
 
+    if any(len(t) == 1 and not t.isascii() for t in _words(text)):
+        # Lines with CJK: cut a recited run of terms off the edges first, then
+        # judge what is left. A name that opens the context can set the model
+        # reciting the rest after real speech ("现在到哪一个 step 了？Alice,
+        # Bob, Acme Labs, ..."): judged whole, that line scored 0.79 and the
+        # speech before the list was lost with it.
+        text = _trim_terms(text, _spans(text), context, looped)
+        return "" if context_fraction(text, context, n) >= CONTEXT_GUARD_OVERLAP else text
+
     if context_fraction(text, context, n) >= CONTEXT_GUARD_OVERLAP:
         return ""
 
-    words = text.split()
-    toks = [_bare(w) for w in words]
+    # Trim by token position in the original text, not by whitespace words: a
+    # Chinese sentence has no spaces, so it would be one "word" and a leak
+    # appended to it could never be cut off.
+    sp = _spans(text)
+    toks = [t for t, _, _ in sp]
     cg = _ngrams(_words(context), n)
+    lo, hi = 0, len(text)
 
-    end = len(words)
+    end = len(toks)
     while end >= n and " ".join(toks[end - n:end]) in cg:
         end -= 1
-    if end < len(words) and (len(words) - end) >= n - 1:
-        words, toks = words[:end], toks[:end]
+    if end < len(toks) and (len(toks) - end) >= n - 1:
+        hi = sp[end - 1][2] if end else 0
+        while hi < len(text) and not text[hi].isspace() and not _TOKEN.match(text, hi):
+            hi += 1   # keep the kept part's own punctuation ("your." stays "your.")
+        toks = toks[:end]
 
     if looped:
         start = 0
         while start + n <= len(toks) and " ".join(toks[start:start + n]) in cg:
             start += 1
         if start > 0 and start >= n - 1:
-            words = words[start + n - 1:] if start + n - 1 <= len(words) else []
+            k = start + n - 1
+            lo = sp[k][1] if k < len(toks) else hi
 
-    return " ".join(words).strip()
+    return text[lo:hi].strip() if lo < hi else ""
+
+
+def _trim_terms(text: str, sp: List[Tuple[str, int, int]], context: str, looped: bool) -> str:
+    """Edge trimming for lines with CJK characters, by whole context terms.
+
+    The word-trigram trim above works for English because its trigrams cross term
+    boundaries ("consent obligation purpose"). With one token per CJK character a
+    single term like 消融实验 holds two trigrams, so a real sentence ending in it
+    lost 实验. Here an edge is cut only where two or more context terms (split at
+    , ; 、 and line ends) sit back to back, which is what a recited list looks like;
+    a sentence that ends in one term keeps it. The leading cut keeps the loop gate.
+    """
+    terms = sorted({tuple(w) for w in (_words(x) for x in re.split(r"[,，;；、\n]+", context)) if w},
+                   key=len, reverse=True)
+    toks = [t for t, _, _ in sp]
+
+    def run(i: int, back: bool) -> Tuple[int, int]:   # (new edge, number of terms)
+        k = 0
+        while True:
+            hit = next((t for t in terms if (len(t) <= i if back else i + len(t) <= len(toks))
+                        and tuple(toks[i - len(t):i] if back else toks[i:i + len(t)]) == t), None)
+            if not hit:
+                return i, k
+            i, k = (i - len(hit), k + 1) if back else (i + len(hit), k + 1)
+
+    lo, hi, end = 0, len(text), len(toks)
+    tail = 0   # a recital cut off mid-term ("..., MiniCPM, Doc"): its partial last term goes too
+    for t in terms:
+        for j in range(min(len(t), end), 0, -1):
+            if toks[end - j:end - 1] == list(t[:j - 1]) and t[j - 1].startswith(toks[end - 1]) \
+                    and (j < len(t) or toks[end - 1] != t[j - 1]):
+                tail = max(tail, j)
+                break
+    e, k = run(end - tail, True)
+    e, k = (e, k) if k else (end, 0)
+    if k >= 2:
+        end, hi = e, (sp[e - 1][2] if e else 0)
+        while hi < len(text) and not text[hi].isspace() and not _TOKEN.match(text, hi):
+            hi += 1
+    if looped:
+        s, k = run(0, False)
+        if k >= 2:
+            lo = sp[s][1] if s < end else hi
+    return text[lo:hi].strip() if lo < hi else ""
 
 
 async def _probe_language(audio_f32: np.ndarray, context: str) -> Optional[str]:
@@ -1110,8 +1195,11 @@ async def vl_proxy(path: str, request: Request):
 async def transcribe(
     files: List[UploadFile] = File(...),
     language: Optional[str] = Query(None, description="Language code (e.g. en, de, fr). None for auto-detect."),
+    context: str = Form("", description="Optional vocabulary hint (names, terms), as on the WebSocket. "
+                        "Goes through the same context guard; capped at TRANSCRIBE_CONTEXT_MAX characters."),
 ):
     await model_ready_event.wait()
+    context = (context or "").strip()[:TRANSCRIBE_CONTEXT_MAX]
 
     if model_status != "ready":
         raise HTTPException(status_code=503, detail=f"Server not ready: {model_status}")
@@ -1136,7 +1224,7 @@ async def transcribe(
                 # Re-segment long uploads: a whole file sent as one request overflows
                 # the model's context (llama-server 400s, and quality collapses well
                 # before that). transcribe_utterance() splits at speech boundaries.
-                return await transcribe_utterance(a, full_lang)
+                return await transcribe_utterance(a, full_lang, context)
 
         results = await asyncio.gather(*(one(a) for a in audio_batch))
         return [{"text": t, "language": lang} for t, lang in results]

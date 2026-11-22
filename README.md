@@ -86,6 +86,7 @@ Poll `GET /health` until `"status": "ready"` before sending requests.
 | `VL_HF_REPO` | `unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M` | Fallback HF repo when local VL GGUFs are absent |
 | `STREAM_VAD_BACKEND` | `silero` | `silero` or `webrtc` for server-side re-segmentation |
 | `CONTEXT_GUARD` | `true` | Prevent context regurgitation on non-speech segments |
+| `TRANSCRIBE_CONTEXT_MAX` | `1000` | Longest `context` accepted by `POST /transcribe`, in characters |
 | `VL_PORT` | `9004` | Internal port for VL subprocess |
 | `ASR_PORT` | `9002` | Default port; overridden by `--port` CLI arg |
 | `ASR_DEVICE` | `""` | GPU index for ASR model (overridden by `--asr-device`) |
@@ -346,7 +347,33 @@ For AWS EC2: also open port 8001 in the instance's **Security Group inbound rule
 
 ```bash
 curl -F "files=@audio.wav" "http://localhost:9002/transcribe?language=English"
+curl -F "files=@audio.wav" -F "context=Alice Tan, Bob Lim, Acme Labs, MiniCPM, DocOwl" "http://localhost:9002/transcribe?language=zh"
 ```
+
+`context` (optional form field) is a vocabulary hint, the same as the WebSocket's: names and terms the model
+should spell. It goes through the same context guard, and is capped at `TRANSCRIBE_CONTEXT_MAX` characters. Keep
+it a short comma-separated list of names and terms, names first. Prose or "heard X" notes make it worse: the model
+weighs the first terms most, and on audio it cannot decode it recites whatever the context holds.
+
+Measured on 3 recorded meetings (1,817 chunks, mostly Chinese with English terms, room microphone), sending
+the meeting assistant's 200-300 character list (21 Nov 2026):
+
+| Team meeting, 742 chunks             | Characters wrong | Names and terms right | Lines lost to the guard | Leaks shown |
+|--------------------------------------|------------------|-----------------------|-------------------------|-------------|
+| no context                           | 17.8%            | 45 of 110             | 0                       | 0           |
+| with the list                        | 18.2%            | 69 of 110             | 0                       | 0           |
+
+The reference is a second pass that heard the audio with the same list. Costs seen with the list: the model
+slips into English a little more on mixed lines, and with no `language` given it translated 2 Chinese lines per
+meeting into English and returned nothing for 1-2 short real ones. Once, after someone said the list's first
+name, it recited the rest of the list after the real speech; the guard cut the list and kept the speech.
+
+The guard handles CJK since 21 Nov (one token per CJK character). Before, every Chinese leak scored 0.00, a
+Chinese line holding one English context term was dropped as a leak ("我们试了 RAG 和 BM25" was lost), and
+`collapse_repeats()` (also used without a context) treated any two Chinese stretches as a repeat and cut the
+text between them. For lines with CJK, edges are trimmed by whole context terms (two or more in a row), so a
+sentence ending in one term keeps it. English results are unchanged (old and new code compared on 3,000 lecture
+lines with synthetic leaks, and 6,000 `collapse_repeats` calls).
 
 ### `WS /transcribe-streaming`
 
