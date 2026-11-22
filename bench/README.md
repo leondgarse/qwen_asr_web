@@ -8,6 +8,7 @@ recordings that matter most.
 ```bash
 uv run bench/asr_bench.py fetch                      # ~1 GB into bench/data/ (gitignored), plus streamed samples
 uv run bench/asr_bench.py run --tag mytag --url http://127.0.0.1:9002
+uv run bench/asr_bench.py gemini --tag mytag --pipeline refine --drafts-tag mytag   # or --pipeline alone [--window 1]
 uv run bench/asr_bench.py score --tag mytag --vs 20261122 --worst 5
 ```
 
@@ -31,6 +32,7 @@ than the live one: a full pass is ~2 hours of requests. `run` resumes where it s
 | `ctx_zh_dialog`  | 19    | 51 min  | same                 | ContextASR-Bench Dialogue, ~3 min multi-speaker Mandarin conversations   |
 | `noise`          | 60    | 8 min   | empty                | near-silence, white/pink/brown noise, mains hum, clicks, 2-15 s          |
 | `lecture_0819`   | 1     | 10 min  | human-checked        | a real lecture recorded in class (local only)                            |
+| `lecture_0819_chunks` | 71 | 10 min | same               | the same lecture cut into 6-12 s chunks, as live audio is sent (local only) |
 | `lectures_plaud` | 3     | 133 min | Plaud (another ASR)  | three full real lectures, ~45 min each (local only)                      |
 
 Samples are fixed (seed 0). The ContextASR-Bench tars are streamed once and only the sampled files
@@ -111,6 +113,65 @@ What this says:
   quarters of that lecture is never decoded. Gain does not help (its peaks are already loud). The live
   mic path segments differently and is not measured here. Without a language set the output also drifts
   into Cantonese and Dutch on unclear stretches.
+
+### Against Gemini: local only, local + Gemini refine, Gemini alone
+
+`asr_bench.py gemini` runs the same items through `gemini-flash-latest` (temperature 0, JSON out) in the two ways
+a client of this server can use it:
+
+- **refine**: up to 26 consecutive items (at most 100 s of audio) in one request, each with this server's text as
+  a draft, plus the end of what came before and the list if any. The prompt is the one the meeting assistant that
+  uses this server sends.
+- **alone**: the same request without drafts, so Gemini is the only recogniser. `--window 1` sends one item
+  per request instead of 26.
+
+Error % below is the **joined** score: the text of each block of 26 consecutive items is joined before scoring,
+so a word Gemini moved to the neighbouring item is not counted twice (2-4% of items, mostly at item boundaries;
+plain per-item scores are in `summary.md`). ctx rows send each item's own list. Cost is Gemini's list price
+(audio $1.00/M tokens, other input $0.30/M, output and thinking $2.50/M) per hour of audio.
+
+```markdown
+| Set                   | Metric        | Local only | Local + refine | Gemini alone, 26 per request | Gemini alone, 1 per request |
+|-----------------------|---------------|------------|----------------|------------------------------|-----------------------------|
+| libri_clean           | WER           | 1.4        | 1.4            | 5.7                          | 2.1                         |
+| libri_other           | WER           | 3.5        | 2.8            | 8.1                          | 4.0                         |
+| libri_other, ctx      | WER           | 3.2        | 2.0            | 15.3                         | 2.4                         |
+| ami                   | WER           | 12.2       | 11.3           | 14.9                         | 15.8                        |
+| earnings22            | WER           | 11.3       | 11.0           | 13.1                         | 14.7                        |
+| voxpopuli             | WER           | 5.7        | 6.8            | 7.2                          | 10.4                        |
+| aishell1              | CER           | 3.2        | 3.3            | 3.8                          | 4.8                         |
+| ascend                | MER           | 10.1       | 8.5            | 15.6                         | 14.1                        |
+| ctx_zh                | CER           | 2.1        | 1.2            | 6.9                          | 5.2                         |
+| ctx_zh, ctx           | CER           | 1.4        | 0.7            | 2.3                          | 1.3                         |
+| ctx_en                | WER           | 7.5        | 8.7            | 13.6                         | 9.3                         |
+| ctx_en, ctx           | WER           | 5.6        | 4.5            | 6.9                          | 6.2                         |
+| ctx_zh_dialog         | CER           | 2.4        | 0.7            | 1.4                          | 1.4                         |
+| lecture_0819_chunks   | WER           | 12.9       | 8.8            | 11.8                         | 12.7                        |
+| noise                 | clips w/ text | 0 of 60    | 57 of 60       | 44 of 60                     | 55 of 60                    |
+| cost per audio hour   |               | own GPU    | $0.14-0.28     | $0.14-0.35                   | $0.47-1.33                  |
+```
+
+`lecture_0819_chunks` is `lecture_0819` cut into 71 chunks of 6-12 s at the quietest 100 ms, the way the
+meeting assistant sends live audio, scored joined against the whole reference.
+
+What this says:
+
+- **Refine is the best or within a point on every set**, and clearly better on code-switching (ASCEND 10.1 ->
+  8.5), the real lecture (12.9 -> 8.8) and entity-dense Mandarin (2.1 -> 1.2, 0.7 with the list). It is slightly
+  worse on European Parliament English (5.7 -> 6.8, mostly rewording) and on synthetic English entity speech without
+  a list.
+- **Gemini alone is worse than this server alone on almost every set**, at either window size. Batching 26 items
+  is cheap but drifts most; one item per request is 3-5x the cost (the prompt is resent each time).
+- **Gemini writes text on noise.** With empty drafts, refine made up a coherent lecture over the noise clips in
+  its first window and the previous-text field carried it on. This server wrote nothing on any of them. A client
+  should only send refine segments this server found speech in (the meeting assistant does).
+- **Gemini invents chunk ids**: without drafts, or on items longer than a minute, it often spreads one item's text
+  across ids that were not in the request (most w1 requests; 4 of ~700 refine windows, all on 1-3 minute items).
+  The harness appends such text to the nearest item at or before that id; keeping only known ids lost whole items.
+- **Other Gemini failures seen**: half a 3-minute dialog missing (the 3.3 for `ctx_zh_dialog` refine with a list
+  is that one item); a 35 s audiobook item replaced by a different passage of the same book, apparently from memory
+  (the 6.0 for `libri_clean` w1 with a list is that item); with a list and no drafts, 111 list terms written into
+  `ctx_en` output that the speaker had not said.
 
 ### What the benchmark changed in the context guard
 

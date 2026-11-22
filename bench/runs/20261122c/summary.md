@@ -1,33 +1,86 @@
-| Set             | Mode     |    n | Metric | Error % | B-WER % | U-WER % | Terms right | List words inserted | Empty | s/item | Speed (x real time) |
-|-----------------|----------|------|--------|---------|---------|---------|-------------|---------------------|-------|--------|---------------------|
-| libri_clean     | none     |  300 | WER    |     1.4 |     6.4 |     0.8 |           - |                   0 |     0 |   0.76 |                  18 |
-| libri_clean     | ctx      |  300 | WER    |     1.3 |     4.4 |     0.9 |           - |                   0 |     0 |   0.53 |                  22 |
-| libri_clean     | distract |  300 | WER    |     1.5 |     6.7 |     0.9 |           - |                   0 |     0 |   0.47 |                  25 |
-| libri_other     | none     |  300 | WER    |     3.5 |    15.5 |     2.2 |           - |                   0 |     0 |   0.66 |                  16 |
-| libri_other     | ctx      |  300 | WER    |     3.2 |    11.7 |     2.3 |           - |                   0 |     0 |   0.48 |                  21 |
-| libri_other     | distract |  300 | WER    |     3.9 |    16.4 |     2.5 |           - |                   0 |     0 |   0.42 |                  24 |
-| ami             | none     |  300 | WER    |    12.2 |       - |       - |           - |                   0 |     1 |   0.41 |                  11 |
-| ami             | distract |  300 | WER    |    12.3 |       - |       - |           - |                   0 |     2 |   0.29 |                  16 |
-| earnings22      | none     |  300 | WER    |    11.4 |       - |       - |           - |                   0 |     0 |   0.53 |                  14 |
-| earnings22      | distract |  300 | WER    |    12.5 |       - |       - |           - |                   0 |     0 |   0.35 |                  20 |
-| voxpopuli       | none     |  300 | WER    |     5.8 |       - |       - |           - |                   0 |     0 |   0.49 |                  14 |
-| voxpopuli       | distract |  300 | WER    |     5.5 |       - |       - |           - |                   0 |     0 |   0.32 |                  21 |
-| aishell1        | none     |  300 | CER    |     3.2 |       - |       - |           - |                   0 |     1 |   0.49 |                  20 |
-| aishell1        | distract |  300 | CER    |     3.3 |       - |       - |           - |                   0 |     1 |   0.34 |                  29 |
-| ascend          | none     |  400 | MER    |    10.2 |       - |       - |           - |                   0 |     0 |   0.49 |                  15 |
-| ascend          | distract |  400 | MER    |    11.6 |       - |       - |           - |                   0 |     1 |   0.33 |                  22 |
-| ctx_zh          | none     |  200 | CER    |     2.1 |       - |       - |   1059/1301 |                   0 |     0 |   4.31 |                  22 |
-| ctx_zh          | ctx      |  200 | CER    |     1.4 |       - |       - |   1260/1301 |                   0 |     0 |   3.11 |                  31 |
-| ctx_zh          | distract |  200 | CER    |     2.3 |       - |       - |   1054/1301 |                   2 |     0 |   3.09 |                  31 |
-| ctx_en          | none     |  200 | WER    |     7.5 |       - |       - |   1144/1577 |                   0 |     0 |   4.00 |                  23 |
-| ctx_en          | ctx      |  200 | WER    |     5.6 |       - |       - |   1362/1577 |                   0 |     0 |   3.05 |                  30 |
-| ctx_en          | distract |  200 | WER    |     7.0 |       - |       - |   1139/1577 |                   3 |     0 |   2.92 |                  31 |
-| ctx_zh_dialog   | none     |   19 | CER    |     2.4 |       - |       - |     137/174 |                   0 |     0 |  13.92 |                  23 |
-| ctx_zh_dialog   | ctx      |   19 | CER    |     1.4 |       - |       - |     169/174 |                   0 |     0 |  10.04 |                  33 |
-| ctx_zh_dialog   | distract |   19 | CER    |     2.5 |       - |       - |     139/174 |                   0 |     0 |   9.94 |                  33 |
-| noise           | none     |   60 | output |     0.0 |       - |       - |           - |             0 items |     - |   0.26 |                  51 |
-| noise           | distract |   60 | output |     0.0 |       - |       - |           - |             0 items |     - |   0.23 |                  58 |
-| lecture_0819    | none     |    1 | WER    |    11.7 |       - |       - |           - |                   0 |     0 |  17.50 |                  34 |
-| lecture_0819    | distract |    1 | WER    |    13.5 |       - |       - |           - |                   0 |     0 |  17.56 |                  34 |
-| lectures_plaud  | none     |    3 | WER    |    64.1 |       - |       - |           - |                   0 |     0 |  59.38 |                  42 |
-| lectures_plaud  | distract |    3 | WER    |    61.6 |       - |       - |           - |                   0 |     0 |  60.42 |                  43 |
+| Set                 | Mode                |    n | Metric | Error % | Joined % | B-WER % | U-WER % | Terms right | List words inserted | Empty | s/item | Speed (x real time) | $ per audio hour |
+|---------------------|---------------------|------|--------|---------|----------|---------|---------|-------------|---------------------|-------|--------|---------------------|-------------|
+| libri_clean         | none                |  300 | WER    |     1.4 |      1.4 |     6.4 |     0.8 |           - |                   0 |     0 |   0.76 |                  18 |           - |
+| libri_clean         | ctx                 |  300 | WER    |     1.3 |      1.3 |     4.4 |     0.9 |           - |                   0 |     0 |   0.53 |                  22 |           - |
+| libri_clean         | distract            |  300 | WER    |     1.5 |      1.5 |     6.7 |     0.9 |           - |                   0 |     0 |   0.47 |                  25 |           - |
+| libri_clean         | gemini_alone        |  300 | WER    |     9.6 |      5.7 |    13.4 |     9.1 |           - |                   0 |     7 |   0.87 |                   - |       $0.14 |
+| libri_clean         | gemini_alone_ctx    |  300 | WER    |     2.1 |      2.1 |     2.0 |     2.1 |           - |                   3 |     1 |   1.04 |                   - |       $0.24 |
+| libri_clean         | gemini_alone_w1     |  300 | WER    |     2.1 |      2.1 |     6.5 |     1.6 |           - |                   0 |     0 |   4.90 |                   - |       $1.01 |
+| libri_clean         | gemini_alone_w1_ctx |  300 | WER    |     6.0 |      6.0 |     1.6 |     6.5 |           - |                   1 |     0 |   4.35 |                   - |       $0.85 |
+| libri_clean         | gemini_refine       |  300 | WER    |     1.4 |      1.4 |     5.8 |     0.9 |           - |                   0 |     0 |   0.88 |                   - |       $0.16 |
+| libri_clean         | gemini_refine_ctx   |  300 | WER    |     2.0 |      2.0 |     1.9 |     2.0 |           - |                   2 |     1 |   1.01 |                   - |       $0.22 |
+| libri_other         | none                |  300 | WER    |     3.5 |      3.5 |    15.5 |     2.2 |           - |                   0 |     0 |   0.66 |                  16 |           - |
+| libri_other         | ctx                 |  300 | WER    |     3.2 |      3.2 |    11.7 |     2.3 |           - |                   0 |     0 |   0.48 |                  21 |           - |
+| libri_other         | distract            |  300 | WER    |     3.9 |      3.9 |    16.4 |     2.5 |           - |                   0 |     0 |   0.42 |                  24 |           - |
+| libri_other         | gemini_alone        |  300 | WER    |    18.1 |      8.1 |    24.9 |    17.3 |           - |                   0 |    24 |   0.86 |                   - |       $0.16 |
+| libri_other         | gemini_alone_ctx    |  300 | WER    |    18.4 |     15.3 |    22.6 |    17.9 |           - |                   6 |    44 |   0.91 |                   - |       $0.19 |
+| libri_other         | gemini_alone_w1     |  300 | WER    |     4.0 |      4.0 |    14.4 |     2.8 |           - |                   0 |     0 |   4.50 |                   - |       $0.98 |
+| libri_other         | gemini_alone_w1_ctx |  300 | WER    |     2.4 |      2.4 |     4.3 |     2.2 |           - |                   0 |     0 |   4.22 |                   - |       $1.01 |
+| libri_other         | gemini_refine       |  300 | WER    |     2.8 |      2.8 |    12.1 |     1.8 |           - |                   0 |     0 |   0.78 |                   - |       $0.16 |
+| libri_other         | gemini_refine_ctx   |  300 | WER    |     2.0 |      2.0 |     5.0 |     1.7 |           - |                   3 |     0 |   0.85 |                   - |       $0.23 |
+| ami                 | none                |  300 | WER    |    12.2 |     12.2 |       - |       - |           - |                   0 |     1 |   0.41 |                  11 |           - |
+| ami                 | distract            |  300 | WER    |    12.3 |     12.3 |       - |       - |           - |                   0 |     2 |   0.29 |                  16 |           - |
+| ami                 | gemini_alone        |  300 | WER    |    15.4 |     14.9 |       - |       - |           - |                   0 |     4 |   0.69 |                   - |       $0.21 |
+| ami                 | gemini_alone_w1     |  300 | WER    |    16.0 |     15.8 |       - |       - |           - |                   0 |     3 |   3.82 |                   - |       $1.20 |
+| ami                 | gemini_refine       |  300 | WER    |    11.3 |     11.3 |       - |       - |           - |                   0 |     2 |   0.70 |                   - |       $0.21 |
+| earnings22          | none                |  300 | WER    |    11.4 |     11.3 |       - |       - |           - |                   0 |     0 |   0.53 |                  14 |           - |
+| earnings22          | distract            |  300 | WER    |    12.5 |     12.5 |       - |       - |           - |                   0 |     0 |   0.35 |                  20 |           - |
+| earnings22          | gemini_alone        |  300 | WER    |    18.0 |     13.1 |       - |       - |           - |                   0 |     0 |   0.76 |                   - |       $0.19 |
+| earnings22          | gemini_alone_w1     |  300 | WER    |    14.9 |     14.7 |       - |       - |           - |                   0 |     0 |   4.41 |                   - |       $1.33 |
+| earnings22          | gemini_refine       |  300 | WER    |    11.0 |     11.0 |       - |       - |           - |                   0 |     0 |   0.79 |                   - |       $0.26 |
+| voxpopuli           | none                |  300 | WER    |     5.8 |      5.7 |       - |       - |           - |                   0 |     0 |   0.49 |                  14 |           - |
+| voxpopuli           | distract            |  300 | WER    |     5.5 |      5.4 |       - |       - |           - |                   0 |     0 |   0.32 |                  21 |           - |
+| voxpopuli           | gemini_alone        |  300 | WER    |     7.2 |      7.2 |       - |       - |           - |                   0 |     0 |   0.78 |                   - |       $0.19 |
+| voxpopuli           | gemini_alone_w1     |  300 | WER    |    10.4 |     10.4 |       - |       - |           - |                   0 |     0 |   4.44 |                   - |       $1.27 |
+| voxpopuli           | gemini_refine       |  300 | WER    |     6.8 |      6.8 |       - |       - |           - |                   0 |     0 |   0.70 |                   - |       $0.24 |
+| aishell1            | none                |  300 | CER    |     3.2 |      3.2 |       - |       - |           - |                   0 |     1 |   0.49 |                  20 |           - |
+| aishell1            | distract            |  300 | CER    |     3.3 |      3.3 |       - |       - |           - |                   0 |     1 |   0.34 |                  29 |           - |
+| aishell1            | gemini_alone        |  300 | CER    |     3.8 |      3.8 |       - |       - |           - |                   0 |     2 |   0.75 |                   - |       $0.17 |
+| aishell1            | gemini_alone_w1     |  300 | CER    |     4.8 |      4.8 |       - |       - |           - |                   0 |     1 |   4.44 |                   - |       $1.17 |
+| aishell1            | gemini_refine       |  300 | CER    |     3.3 |      3.3 |       - |       - |           - |                   0 |     1 |   0.76 |                   - |       $0.18 |
+| ascend              | none                |  400 | MER    |    10.2 |     10.1 |       - |       - |           - |                   0 |     0 |   0.49 |                  15 |           - |
+| ascend              | distract            |  400 | MER    |    11.6 |     11.6 |       - |       - |           - |                   0 |     1 |   0.33 |                  22 |           - |
+| ascend              | gemini_alone        |  400 | MER    |    22.9 |     15.6 |       - |       - |           - |                   0 |     5 |   0.77 |                   - |       $0.17 |
+| ascend              | gemini_alone_w1     |  400 | MER    |    14.2 |     14.1 |       - |       - |           - |                   0 |     0 |   4.65 |                   - |       $1.05 |
+| ascend              | gemini_refine       |  400 | MER    |     8.5 |      8.5 |       - |       - |           - |                   0 |     0 |   0.82 |                   - |       $0.22 |
+| ctx_zh              | none                |  200 | CER    |     2.1 |      2.1 |       - |       - |   1059/1301 |                   0 |     0 |   4.31 |                  22 |           - |
+| ctx_zh              | ctx                 |  200 | CER    |     1.4 |      1.4 |       - |       - |   1260/1301 |                   0 |     0 |   3.11 |                  31 |           - |
+| ctx_zh              | distract            |  200 | CER    |     2.3 |      2.3 |       - |       - |   1054/1301 |                   2 |     0 |   3.09 |                  31 |           - |
+| ctx_zh              | gemini_alone        |  200 | CER    |     8.4 |      6.9 |       - |       - |   1086/1301 |                   0 |     9 |   6.34 |                   - |       $0.28 |
+| ctx_zh              | gemini_alone_ctx    |  200 | CER    |     3.2 |      2.3 |       - |       - |   1273/1301 |                   5 |     2 |   6.25 |                   - |       $0.33 |
+| ctx_zh              | gemini_alone_w1     |  200 | CER    |     5.2 |      5.2 |       - |       - |   1129/1301 |                   0 |     3 |   7.99 |                   - |       $0.63 |
+| ctx_zh              | gemini_alone_w1_ctx |  200 | CER    |     1.3 |      1.3 |       - |       - |   1291/1301 |                   0 |     0 |  11.02 |                   - |       $0.71 |
+| ctx_zh              | gemini_refine       |  200 | CER    |     1.2 |      1.2 |       - |       - |   1197/1301 |                   0 |     0 |   8.61 |                   - |       $0.28 |
+| ctx_zh              | gemini_refine_ctx   |  200 | CER    |     0.7 |      0.7 |       - |       - |   1297/1301 |                   1 |     0 |   8.04 |                   - |       $0.28 |
+| ctx_en              | none                |  200 | WER    |     7.5 |      7.5 |       - |       - |   1144/1577 |                   0 |     0 |   4.00 |                  23 |           - |
+| ctx_en              | ctx                 |  200 | WER    |     5.6 |      5.6 |       - |       - |   1362/1577 |                   0 |     0 |   3.05 |                  30 |           - |
+| ctx_en              | distract            |  200 | WER    |     7.0 |      7.0 |       - |       - |   1139/1577 |                   3 |     0 |   2.92 |                  31 |           - |
+| ctx_en              | gemini_alone        |  200 | WER    |    49.5 |     13.6 |       - |       - |    918/1577 |                   0 |     6 |   5.57 |                   - |       $0.32 |
+| ctx_en              | gemini_alone_ctx    |  200 | WER    |    21.7 |      6.9 |       - |       - |   1298/1577 |                 111 |     0 |   6.17 |                   - |       $0.35 |
+| ctx_en              | gemini_alone_w1     |  200 | WER    |     9.3 |      9.3 |       - |       - |   1173/1577 |                   0 |     0 |   7.16 |                   - |       $0.47 |
+| ctx_en              | gemini_alone_w1_ctx |  200 | WER    |     6.2 |      6.2 |       - |       - |   1409/1577 |                   0 |     0 |   9.41 |                   - |       $0.80 |
+| ctx_en              | gemini_refine       |  200 | WER    |     8.7 |      8.7 |       - |       - |   1201/1577 |                   0 |     0 |   5.71 |                   - |       $0.27 |
+| ctx_en              | gemini_refine_ctx   |  200 | WER    |     4.5 |      4.5 |       - |       - |   1485/1577 |                   0 |     0 |   5.93 |                   - |       $0.26 |
+| ctx_zh_dialog       | none                |   19 | CER    |     2.4 |      2.4 |       - |       - |     137/174 |                   0 |     0 |  13.92 |                  23 |           - |
+| ctx_zh_dialog       | ctx                 |   19 | CER    |     1.4 |      1.4 |       - |       - |     169/174 |                   0 |     0 |  10.04 |                  33 |           - |
+| ctx_zh_dialog       | distract            |   19 | CER    |     2.5 |      2.5 |       - |       - |     139/174 |                   0 |     0 |   9.94 |                  33 |           - |
+| ctx_zh_dialog       | gemini_alone        |   19 | CER    |     1.4 |      1.4 |       - |       - |     160/174 |                   0 |     0 |  14.11 |                   - |       $0.21 |
+| ctx_zh_dialog       | gemini_alone_ctx    |   19 | CER    |     1.0 |      1.0 |       - |       - |     173/174 |                   0 |     0 |  15.07 |                   - |       $0.25 |
+| ctx_zh_dialog       | gemini_alone_w1     |   19 | CER    |     1.4 |      1.4 |       - |       - |     166/174 |                   0 |     0 |  14.74 |                   - |       $0.19 |
+| ctx_zh_dialog       | gemini_alone_w1_ctx |   19 | CER    |     1.1 |      1.1 |       - |       - |     172/174 |                   0 |     0 |  15.81 |                   - |       $0.31 |
+| ctx_zh_dialog       | gemini_refine       |   19 | CER    |     0.7 |      0.7 |       - |       - |     167/174 |                   0 |     0 |   7.65 |                   - |       $0.16 |
+| ctx_zh_dialog       | gemini_refine_ctx   |   19 | CER    |     3.3 |      3.3 |       - |       - |     173/174 |                   0 |     0 |  16.34 |                   - |       $0.20 |
+| noise               | none                |   60 | output |     0.0 |      0.0 |       - |       - |           - |             0 items |     - |   0.26 |                  51 |           - |
+| noise               | distract            |   60 | output |     0.0 |      0.0 |       - |       - |           - |             0 items |     - |   0.23 |                  58 |           - |
+| noise               | gemini_alone        |   60 | output |    73.3 |     73.3 |       - |       - |           - |             0 items |     - |   0.99 |                   - |       $0.17 |
+| noise               | gemini_alone_w1     |   60 | output |    91.7 |     91.7 |       - |       - |           - |             0 items |     - |   5.32 |                   - |       $0.65 |
+| noise               | gemini_refine       |   60 | output |    95.0 |     95.0 |       - |       - |           - |             0 items |     - |   0.87 |                   - |       $0.14 |
+| lecture_0819        | none                |    1 | WER    |    11.7 |     11.7 |       - |       - |           - |                   0 |     0 |  17.50 |                  34 |           - |
+| lecture_0819        | distract            |    1 | WER    |    13.5 |     13.5 |       - |       - |           - |                   0 |     0 |  17.56 |                  34 |           - |
+| lecture_0819_chunks | none                |   71 | WER    |    12.9 |     12.9 |       - |       - |           - |                   0 |     0 |   0.59 |                  27 |           - |
+| lecture_0819_chunks | distract            |   71 | WER    |    13.3 |     13.3 |       - |       - |           - |                   0 |     0 |   0.62 |                  27 |           - |
+| lecture_0819_chunks | gemini_alone        |   71 | WER    |    11.8 |     11.8 |       - |       - |           - |                   0 |     0 |   0.96 |                   - |       $0.14 |
+| lecture_0819_chunks | gemini_alone_w1     |   71 | WER    |    12.7 |     12.7 |       - |       - |           - |                   0 |     0 |   5.59 |                   - |       $0.81 |
+| lecture_0819_chunks | gemini_refine       |   71 | WER    |     8.8 |      8.8 |       - |       - |           - |                   0 |     0 |   1.15 |                   - |       $0.17 |
+| lectures_plaud      | none                |    3 | WER    |    64.1 |     64.1 |       - |       - |           - |                   0 |     0 |  59.38 |                  42 |           - |
+| lectures_plaud      | distract            |    3 | WER    |    61.6 |     61.6 |       - |       - |           - |                   0 |     0 |  60.42 |                  43 |           - |

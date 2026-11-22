@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["pyarrow", "soundfile", "numpy", "huggingface_hub", "whisper-normalizer", "zhconv", "cn2an"]
+# dependencies = ["pyarrow", "soundfile", "numpy", "huggingface_hub", "whisper-normalizer", "zhconv", "cn2an", "rapidfuzz"]
 # ///
 """Accuracy benchmark for the /transcribe endpoint.
 
@@ -73,10 +73,12 @@ SETS = {
     # Local recordings, never committed (course material). Long-form: one request per file.
     "lecture_0819": dict(src="local", lang="en", files=[("08_19_1_10min", "ground_truth/08_19_1_10min.wav", "ground_truth/08_19_1_10min.txt")],
                          about="10 min of a real lecture, human-checked transcript (local only)"),
+    "lecture_0819_chunks": dict(src="local_chunks", lang="en", of="lecture_0819",
+                         about="the same 10 min cut at pauses into 6-12 s chunks, as the meeting tool sends them; scored joined (local only)"),
     "lectures_plaud": dict(src="local", lang="en", files=[(f"08_25_{i}", f"ground_truth/08_25_{i}.wav", f"ground_truth/08_25_{i}_plaud.txt") for i in (1, 2, 3)],
                          about="3 full real lectures (~45 min each) vs Plaud's transcript, a peer ASR system (local only)"),
 }
-LOCAL = {k for k, v in SETS.items() if v["src"] == "local"}
+LOCAL = {k for k, v in SETS.items() if v["src"] in ("local", "local_chunks")}
 
 
 # ----------------------------------------------------------------------------- fetch
@@ -228,6 +230,34 @@ def fetch_local(name: str, cfg: dict):
     write_manifest(name, rows)
 
 
+def fetch_local_chunks(name: str, cfg: dict):
+    """Cut a local long recording at its quietest 100 ms between 6 and 12 s, the way a live meeting's
+    chunks are cut. The reference stays whole (groups.json); `score` joins the chunks' text."""
+    rows, groups = [], {}
+    for src in load_manifest(cfg["of"]):
+        a, sr = sf.read(src["audio"], dtype="float32")
+        if a.ndim > 1:
+            a = a.mean(axis=1)
+        hop = sr // 10
+        rms = np.sqrt(np.convolve(a ** 2, np.ones(hop) / hop, mode="same")[::hop] + 1e-12)
+        start, k = 0, 0
+        while start < len(a):
+            if len(a) - start <= 12 * sr:
+                end = len(a)
+            else:
+                lo, hi = (start + 6 * sr) // hop, (start + 12 * sr) // hop
+                end = (lo + int(np.argmin(rms[lo:hi]))) * hop
+            p = DATA / name / "audio" / f"{src['id']}_{k:03d}.wav"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(p, a[start:end], sr, subtype="PCM_16")
+            rows.append(dict(id=p.stem, audio=str(p.relative_to(DATA)), ref="", lang=cfg["lang"],
+                             dur=round((end - start) / sr, 2), group=src["id"]))
+            start, k = end, k + 1
+        groups[src["id"]] = src["ref"]
+    (DATA / name / "groups.json").write_text(json.dumps(groups, ensure_ascii=False))
+    write_manifest(name, rows)
+
+
 def build_pools():
     """Distractor lists: entity lists of ContextASR-Bench items that are NOT in any sampled set,
     three joined per list (~150-300 characters, the size the meeting assistant sends)."""
@@ -257,7 +287,8 @@ def cmd_fetch(a):
     names = a.sets or list(SETS)
     for name in names:
         cfg = SETS[name]
-        fn = {"esb": fetch_parquet, "hf": fetch_parquet, "ctxb": fetch_ctxb, "synth": fetch_noise, "local": fetch_local}[cfg["src"]]
+        fn = {"esb": fetch_parquet, "hf": fetch_parquet, "ctxb": fetch_ctxb, "synth": fetch_noise, "local": fetch_local,
+              "local_chunks": fetch_local_chunks}[cfg["src"]]
         fn(name, cfg)
     build_pools()
 
@@ -356,6 +387,159 @@ def cmd_run(a):
             print(f"{name}.{mode}: finished in {wall:.0f}s", flush=True)
 
 
+# ----------------------------------------------------------------------------- gemini
+# The meeting assistant's second pass (case-demos toolbox/meeting, refine()): consecutive chunks go
+# together with the first recogniser's draft of each and the meeting's vocabulary. Copied verbatim
+# so the numbers describe what runs; "alone" is the same prompt with the drafts taken out.
+REFINE_PROMPT = """Transcribe a stretch of a meeting ({lang}; English technical terms kept in English as people say \
+them). The audio comes as consecutive chunks; each has a draft from another speech recogniser, which often mishears \
+names, technical terms and numbers. Use the whole stretch for context (a sentence may run across chunks), but write \
+for each chunk only what is said in its own audio, trusting the audio over the draft. Return every chunk id with its \
+text ("" when no one speaks). Do not add anything that was not said. Spell names and terms as the list below \
+spells them when the audio fits one; never swap in a better-known name that sounds alike.
+Words that may come up: {vocab}
+What was said just before: {prev}"""
+ALONE_PROMPT = """Transcribe a stretch of a meeting ({lang}; English technical terms kept in English as people say \
+them). The audio comes as consecutive chunks. Use the whole stretch for context (a sentence may run across chunks), \
+but write for each chunk only what is said in its own audio. Return every chunk id with its text ("" when no one \
+speaks). Do not add anything that was not said. Spell names and terms as the list below spells them when the audio \
+fits one; never swap in a better-known name that sounds alike.
+Words that may come up: {vocab}
+What was said just before: {prev}"""
+SCHEMA = {"type": "object", "properties": {"chunks": {"type": "array", "items": {"type": "object", "properties": {
+    "i": {"type": "integer"}, "text": {"type": "string"}}, "required": ["i", "text"]}}}, "required": ["chunks"]}
+GEMINI = "https://generativelanguage.googleapis.com/v1beta/models"
+WIN_ITEMS, WIN_SECONDS = 26, 100   # the meeting tool's whole-meeting window: 26 chunks, ~106 s of speech
+
+
+def gemini_key() -> str:
+    import os
+    if os.environ.get("GEMINI_API_KEY"):
+        return os.environ["GEMINI_API_KEY"]
+    for line in (Path.home() / ".config/qwen-asr/env").read_text().splitlines():
+        if line.startswith("GEMINI_API_KEY="):
+            return line.split("=", 1)[1].strip().strip('"')
+    sys.exit("GEMINI_API_KEY not set")
+
+
+def gemini_call(model: str, key: str, parts: list) -> tuple[dict, dict]:
+    body = {"contents": [{"parts": parts}], "generationConfig": {
+        "temperature": 0, "responseMimeType": "application/json", "responseSchema": SCHEMA}}
+    req = urllib.request.Request(f"{GEMINI}/{model}:generateContent", data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req, timeout=300) as r:
+                out = json.load(r)
+            text = "".join(p.get("text", "") for p in out["candidates"][0]["content"].get("parts", []) if not p.get("thought"))
+            return [(int(c["i"]), str(c["text"])) for c in json.loads(text).get("chunks", [])], out.get("usageMetadata", {})
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 5:
+                raise
+        except (TimeoutError, urllib.error.URLError, ConnectionError):
+            if attempt == 5:
+                raise
+        except (json.JSONDecodeError, KeyError, IndexError):
+            if attempt == 5:
+                return [], {}
+        time.sleep(min(60, 5 * 2 ** attempt))
+
+
+def cmd_gemini(a):
+    key = gemini_key()
+    out_dir = RUNS / a.tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    names = a.sets or [s for s in SETS if (DATA / s / "manifest.jsonl").exists() and s not in ("lecture_0819", "lectures_plaud")]
+    jobs = []
+    for name in names:
+        items = load_manifest(name)
+        if items[0].get("longform"):
+            continue
+        for lst in a.lists.split(","):
+            if lst == "ctx" and not any(it.get("terms") for it in items):
+                continue
+            jobs.append((name, items, lst))
+    usage_path, ulock = out_dir / "gemini_usage.jsonl", threading.Lock()
+
+    def one_set(job):
+        name, items, lst = job
+        mode = f"gemini_{a.pipeline}" + (f"_w{a.window}" if a.window != WIN_ITEMS else "") + ("_ctx" if lst == "ctx" else "")
+        path = out_dir / f"{name}.{mode}.jsonl"
+        done = {json.loads(l)["id"] for l in open(path)} if path.exists() else set()
+        drafts = {}
+        if a.pipeline == "refine":
+            dp = RUNS / a.drafts_tag / f"{name}.{lst}.jsonl"
+            if not dp.exists():
+                print(f"{name}.{mode}: no drafts at {dp}, skipped"); return
+            drafts = {json.loads(l)["id"]: json.loads(l)["hyp"] for l in open(dp)}
+        windows, cur, dur = [], [], 0.0
+        for it in items:
+            if cur and (len(cur) >= a.window or dur + it["dur"] > WIN_SECONDS):
+                windows.append(cur); cur, dur = [], 0.0
+            cur.append(it); dur += it["dur"]
+        if cur:
+            windows.append(cur)
+        lang = {"zh": "mostly Mandarin Chinese", "en": "English"}.get(items[0]["lang"], "Mandarin Chinese or English")
+        prev, t0, n = "", time.time(), 0
+        for w in windows:
+            if all(it["id"] in done for it in w):
+                continue
+            terms, seen = [], set()
+            for it in w:
+                for t in (it.get("terms") or []) if lst == "ctx" else []:
+                    if t.lower() not in seen:
+                        seen.add(t.lower()); terms.append(t)
+            tmpl = REFINE_PROMPT if a.pipeline == "refine" else ALONE_PROMPT
+            parts = [{"text": tmpl.format(lang=lang, vocab="; ".join(terms) or "(none)", prev=prev[-600:] or "(start)")}]
+            for k, it in enumerate(w):
+                head = f"Chunk {k} (draft: {drafts.get(it['id'], '')})" if a.pipeline == "refine" else f"Chunk {k}"
+                parts += [{"text": head}, {"inline_data": {"mime_type": "audio/wav",
+                                                           "data": __import__("base64").b64encode((DATA / it["audio"]).read_bytes()).decode()}}]
+            t1 = time.time()
+            got, usage = gemini_call(a.model, key, parts)
+            sec = time.time() - t1
+            # Gemini sometimes splits one chunk's speech over ids it makes up (one 6 s chunk came back as
+            # ids 0, 5, 7, 9, 12, ...). Text under an id outside the window goes to the nearest real chunk
+            # before it; keeping only the window's ids lost most of a long chunk's words.
+            texts, extra = [""] * len(w), 0
+            for i, t in got:
+                k = min(max(i, 0), len(w) - 1)
+                extra += len(t) if i != k else 0
+                texts[k] = (texts[k] + " " + re.sub(r"\s*\n\s*", " ", t)).strip()
+            with ulock:
+                with open(path, "a") as f:
+                    for it, t in zip(w, texts):
+                        f.write(json.dumps(dict(id=it["id"], hyp=t, sec=round(sec / len(w), 3),
+                                                context="; ".join(terms)), ensure_ascii=False) + "\n")
+                with open(usage_path, "a") as f:
+                    f.write(json.dumps(dict(set=name, mode=mode, items=len(w), audio_s=round(sum(i["dur"] for i in w), 1),
+                                            extra_chars=extra, ids=[i for i, _ in got],
+                                            sec=round(sec, 1), model=a.model, usage=usage)) + "\n")
+            prev = (prev + " " + " ".join(texts)).strip()
+            n += len(w)
+        print(f"{name}.{mode}: {n} items in {time.time()-t0:.0f}s", flush=True)
+
+    with ThreadPoolExecutor(a.workers) as ex:
+        list(ex.map(one_set, jobs))
+
+
+def gemini_cost(out_dir: Path) -> dict:
+    """US dollars per mode from usageMetadata, at the published 2.5 Flash prices (audio $1.00/M,
+    other input $0.30/M, output and thinking $2.50/M), the prices case-demos' ai_usage applies."""
+    cost = {}
+    p = out_dir / "gemini_usage.jsonl"
+    if not p.exists():
+        return cost
+    for l in open(p):
+        r = json.loads(l); u = r["usage"]
+        audio = sum(int(d.get("tokenCount") or 0) for d in u.get("promptTokensDetails") or [] if d.get("modality") == "AUDIO")
+        tin, tout = int(u.get("promptTokenCount") or 0), int(u.get("candidatesTokenCount") or 0) + int(u.get("thoughtsTokenCount") or 0)
+        c = ((tin - audio) * 0.30 + audio * 1.00 + tout * 2.50) / 1e6
+        k = cost.setdefault(f"{r['set']}.{r['mode']}", [0.0, 0.0])
+        k[0] += c; k[1] += r["audio_s"]
+    return cost
+
+
 # ----------------------------------------------------------------------------- score
 _EN = None
 _CJK = r"぀-ヿ㐀-䶿一-鿿豈-﫿가-힯"
@@ -406,18 +590,13 @@ def tokens(text: str, lang: str) -> list[str]:
     return out
 
 
-def align(r: list[str], h: list[str]):
-    """Levenshtein with backtrace -> (S, D, I, ops) where ops are (code, ref_i, hyp_j)."""
+def align(r: list[str], h: list[str], ops: bool = False):
+    """Word (or character) edit distance -> (errors, ops). ops, a backtrace of (code, ref_i, hyp_j),
+    only when asked (B-WER needs it); otherwise rapidfuzz computes the distance in C."""
     n, m = len(r), len(h)
-    if n * m > 4_000_000:   # long-form: counts only (row-by-row DP), no backtrace
-        prev = list(range(m + 1))
-        for i in range(1, n + 1):
-            cur = [i] + [0] * m
-            ri = r[i - 1]
-            for j in range(1, m + 1):
-                cur[j] = min(prev[j - 1] + (ri != h[j - 1]), prev[j] + 1, cur[j - 1] + 1)
-            prev = cur
-        return prev[m], None
+    if not ops:
+        from rapidfuzz.distance import Levenshtein
+        return Levenshtein.distance(r, h), None
     D = np.zeros((n + 1, m + 1), dtype=np.int32)
     D[:, 0] = np.arange(n + 1); D[0, :] = np.arange(m + 1)
     for i in range(1, n + 1):
@@ -453,6 +632,18 @@ def score_file(name: str, mode: str, path: Path) -> dict | None:
     if not recs:
         return None
     lang = items[recs[0]["id"]]["lang"]
+    gp = DATA / name / "groups.json"
+    if gp.exists():   # chunks of a long recording: join their text, score against the whole reference
+        groups = json.loads(gp.read_text())
+        by = {r["id"]: r for r in recs}
+        st = dict(n=len(recs), err=0, ref=0, empty=0, nonempty_noise=0, leak=0, ins_terms=0, terms=0, terms_hit=0,
+                  b_err=0, b_ref=0, u_err=0, u_ref=0, sec=[r["sec"] for r in recs], dur=sum(items[r["id"]]["dur"] for r in recs), per=[])
+        for g, ref in groups.items():
+            hyp = " ".join(by[i]["hyp"] for i in sorted(by) if items[i].get("group") == g)
+            r, h = tokens(ref, lang), tokens(hyp, lang)
+            e, _ = align(r, h)
+            st["err"] += e; st["ref"] += len(r); st["per"].append((e / max(1, len(r)), g))
+        return st
     st = dict(n=len(recs), err=0, ref=0, empty=0, nonempty_noise=0, leak=0, ins_terms=0,
               terms=0, terms_hit=0, b_err=0, b_ref=0, u_err=0, u_ref=0, sec=[], dur=0.0, per=[])
     for rec in recs:
@@ -465,7 +656,7 @@ def score_file(name: str, mode: str, path: Path) -> dict | None:
             st["nonempty_noise"] += bool(h)
             st["leak"] += any(has_term(h, t) for t in ctx_toks)
             continue
-        e, ops = align(r, h)
+        e, ops = align(r, h, ops=it.get("bias_words") is not None)
         st["err"] += e; st["ref"] += len(r); st["empty"] += not h
         st["per"].append((e / len(r), rec["id"]))
         # list terms the model wrote that the speaker did not say
@@ -483,6 +674,18 @@ def score_file(name: str, mode: str, path: Path) -> dict | None:
                 if ri is not None:
                     st[k + "_ref"] += 1
                 st[k + "_err"] += code != "C"
+    # Joined: blocks of 26 consecutive items (manifest order), text joined, so a line that lands on its
+    # neighbour's chunk (a windowed model does this now and then) counts once, not as two wrong lines.
+    order = [i for i in items if i in {r["id"] for r in recs}]
+    by = {r["id"]: r["hyp"] for r in recs}
+    st["j_err"] = st["j_ref"] = 0
+    for k in range(0, len(order), WIN_ITEMS):
+        blk = [i for i in order[k:k + WIN_ITEMS] if items[i]["ref"]]
+        r = tokens(" ".join(items[i]["ref"] for i in blk), lang)
+        h = tokens(" ".join(by[i] for i in blk), lang)
+        if r:
+            e, _ = align(r, h)
+            st["j_err"] += e; st["j_ref"] += len(r)
     return st
 
 
@@ -493,8 +696,11 @@ def fmt_pct(a, b):
 def cmd_score(a):
     out_dir = RUNS / a.tag
     rows = []
+    order = {"none": 0, "ctx": 1, "distract": 2}
     for name in SETS:
-        for mode in ("none", "ctx", "distract"):
+        modes = sorted({q.name[len(name) + 1:-6] for q in out_dir.glob(f"{name}.*.jsonl")
+                        if "." not in q.name[len(name) + 1:-6]}, key=lambda m: (order.get(m, 3), m))
+        for mode in modes:
             p = out_dir / f"{name}.{mode}.jsonl"
             if p.exists():
                 st = score_file(name, mode, p)
@@ -503,8 +709,9 @@ def cmd_score(a):
     unit = {"en": "WER", "zh": "CER", "mix": "MER"}
     tp = out_dir / "timing.json"
     timing = json.loads(tp.read_text()) if tp.exists() else {}
-    lines = ["| Set             | Mode     |    n | Metric | Error % | B-WER % | U-WER % | Terms right | List words inserted | Empty | s/item | Speed (x real time) |",
-             "|-----------------|----------|------|--------|---------|---------|---------|-------------|---------------------|-------|--------|---------------------|"]
+    gcost = gemini_cost(out_dir)
+    lines = ["| Set                 | Mode                |    n | Metric | Error % | Joined % | B-WER % | U-WER % | Terms right | List words inserted | Empty | s/item | Speed (x real time) | $ per audio hour |",
+             "|---------------------|---------------------|------|--------|---------|----------|---------|---------|-------------|---------------------|-------|--------|---------------------|-------------|"]
     summary = {}
     for name, mode, st in rows:
         lang = SETS[name]["lang"]
@@ -518,13 +725,18 @@ def cmd_score(a):
             ins = f"{st['ins_terms']}"
         terms = f"{st['terms_hit']}/{st['terms']}" if st["terms"] else "-"
         bw, uw = fmt_pct(st["b_err"], st["b_ref"]), fmt_pct(st["u_err"], st["u_ref"])
+        joined = fmt_pct(st.get("j_err", 0), st.get("j_ref", 0)) if st.get("j_ref") else err
         sec = statistics.median(st["sec"])
         items, wall = timing.get(f"{name}.{mode}", [0, 0])
         # audio seconds per wall second, from complete passes only (resumed runs mix in queue time)
         speed = st["dur"] / wall if wall and items >= st["n"] else 0
-        lines.append(f"| {name:15s} | {mode:8s} | {st['n']:4d} | {metric:6s} | {err:>7s} | {bw:>7s} | {uw:>7s} | {terms:>11s} | {ins:>19s} | {empty:>5s} | {sec:6.2f} | {(f'{speed:.0f}' if speed else '-'):>19s} |")
-        summary[f"{name}.{mode}"] = dict(n=st["n"], metric=metric, err=err, b_wer=bw, u_wer=uw, terms=terms, inserted=ins,
-                                         empty=empty, median_s=round(sec, 3), speed=round(speed, 1))
+        gc = gcost.get(f"{name}.{mode}")
+        per_hour = gc[0] / gc[1] * 3600 if gc and gc[1] else None   # hosted: US$ per hour of audio
+        cost = f"${per_hour:.2f}" if per_hour is not None else "-"
+        lines.append(f"| {name:19s} | {mode:19s} | {st['n']:4d} | {metric:6s} | {err:>7s} | {joined:>8s} | {bw:>7s} | {uw:>7s} | {terms:>11s} | {ins:>19s} | {empty:>5s} | {sec:6.2f} | {(f'{speed:.0f}' if speed else '-'):>19s} | {cost:>11s} |")
+        summary[f"{name}.{mode}"] = dict(n=st["n"], metric=metric, err=err, joined=joined, b_wer=bw, u_wer=uw, terms=terms, inserted=ins,
+                                         empty=empty, median_s=round(sec, 3), speed=round(speed, 1),
+                                         usd_per_audio_hour=None if per_hour is None else round(per_hour, 3))
     table = "\n".join(lines)
     print(table)
     (out_dir / "summary.md").write_text(table + "\n")
@@ -555,12 +767,22 @@ def main():
                    help="auto: no language sent (as the meeting tool does when none is set); set: send the set's language")
     r.add_argument("--workers", type=int, default=2)
     r.add_argument("--note", default="")
+    g = sp.add_parser("gemini", help="the meeting tool's second pass (refine) or the same prompt without drafts (alone)")
+    g.add_argument("sets", nargs="*")
+    g.add_argument("--tag", required=True)
+    g.add_argument("--pipeline", choices=["refine", "alone"], required=True)
+    g.add_argument("--drafts-tag", default="", help="refine: the run whose qwen outputs are the drafts")
+    g.add_argument("--lists", default="none,ctx", help="none: no vocabulary; ctx: the items' own lists")
+    g.add_argument("--model", default="gemini-flash-latest")
+    g.add_argument("--window", type=int, default=WIN_ITEMS,
+                   help="items per request (default 26, the meeting tool's; 1 = one chunk per request)")
+    g.add_argument("--workers", type=int, default=4, help="sets in parallel; windows within a set run in order")
     s = sp.add_parser("score")
     s.add_argument("--tag", required=True)
     s.add_argument("--vs")
     s.add_argument("--worst", type=int, default=0)
     a = ap.parse_args()
-    {"fetch": cmd_fetch, "run": cmd_run, "score": cmd_score}[a.cmd](a)
+    {"fetch": cmd_fetch, "run": cmd_run, "gemini": cmd_gemini, "score": cmd_score}[a.cmd](a)
 
 
 if __name__ == "__main__":

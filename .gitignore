@@ -61,5 +61,5 @@ test_results/*
 
 # Benchmark (bench/): audio and per-item transcripts stay local; summaries are tracked
 bench/data/
-bench/runs/*/*.jsonl
+bench/runs/**/*.jsonl
 bench/logs/
