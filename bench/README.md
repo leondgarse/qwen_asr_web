@@ -193,6 +193,54 @@ model writes *without* separators ("... Alice Tan Bob Lim Alice Tan Bob Lim") co
 Alice Tan Bob Lim Alice Tan". With commas, as the model nearly always writes a list, `_cut_recitals()`
 removes it whole.
 
+### Other models (4 Dec 2026): none replaces Qwen3-ASR-1.7B
+
+Four models from the Open ASR leaderboard, run through this benchmark on the same sets (runs `20261204-*`;
+`20261204-base` is Qwen3-ASR-1.7B again on the same llama.cpp build, within 0.2 of `20261122c`):
+
+| Model                                   | What it is                                                      | How it was run                                  |
+|-----------------------------------------|-----------------------------------------------------------------|-------------------------------------------------|
+| `oruk/oruk-fourier-2b`                  | Qwen3-ASR-1.7B fine-tune, English only; CC BY-NC 4.0             | its own Q8_0 GGUF pair, in this server          |
+| `Musci-research/Musci-ASR-qwen-1019-hf` | Qwen3-ASR-1.7B RL fine-tune, English data; Apache-2.0            | converted to Q8_0 GGUF, in this server          |
+| `oruk/orukqwen-asr-1.7b`                | Qwen3-ASR-1.7B RL fine-tune blended 50/50 with base; Apache-2.0  | converted to Q8_0 GGUF, in this server          |
+| `TheStageAI/thewhisper-large-v3-turbo`  | Whisper large-v3-turbo fine-tune; CC-BY-4.0                      | transformers fp16, the list as Whisper's prompt |
+
+Error %, no list unless marked:
+
+```markdown
+| Set                       | Qwen3-ASR | Fourier | Musci | orukqwen | Whisper turbo |
+|---------------------------|-----------|---------|-------|----------|---------------|
+| libri_other               |       3.5 |     3.0 |   3.1 |      3.5 |           3.8 |
+| libri_other, own list     |       3.3 |     2.8 |   3.0 |      3.1 |          41.9 |
+| ami                       |      12.0 |     9.8 |  11.7 |     11.0 |           8.8 |
+| earnings22                |      11.4 |    10.7 |   8.4 |     12.0 |           9.7 |
+| voxpopuli                 |       5.8 |     7.1 |   6.8 |      6.1 |           6.5 |
+| aishell1                  |       3.2 |     3.5 |   3.3 |      3.2 |           5.7 |
+| ascend                    |      10.2 |     9.8 |   9.4 |     10.1 |          13.4 |
+| ctx_zh                    |       2.1 |     4.8 |  15.0 |      2.1 |           8.2 |
+| ctx_zh, own list          |       1.4 |    11.1 |   9.2 |      1.3 |           4.8 |
+| ctx_en, own list          |       5.6 |    11.3 |  10.3 |      5.1 |           6.4 |
+| ctx_zh_dialog             |       2.4 |     2.7 |  16.8 |      2.4 |           7.0 |
+| noise (clips with text)   |      0/60 |    0/60 |  0/60 |     0/60 |         18/60 |
+| lecture_0819_chunks       |      12.9 |    14.8 |  12.4 |     12.8 |          13.0 |
+```
+
+- The English fine-tunes help English meeting and call audio (AMI 12.0 -> 9.8 Fourier, earnings 11.4 -> 8.4
+  Musci) and hurt Mandarin, most on items over ~30 s: Musci returns 27 of 200 `ctx_zh` items at under 70% of the
+  base's length, some with a stray "indeed". With them a list stops helping (Fourier `ctx_zh` 4.8 -> 11.1 with
+  its own list).
+- orukqwen stays within 0.5 of the base everywhere; the gain is too small to switch.
+- Whisper turbo writes text on silence and noise (18 of 60 clips, 39 with an unrelated list), and a 100-word list
+  as its prompt breaks it (`libri_other` 41.9).
+- On recorded meetings of the client that uses this server (Mandarin and English, ~2,800 chunks, scored by that
+  client), Qwen3-ASR-1.7B had the lowest error of the five on every meeting.
+- Converting the two HF-native checkpoints: `convert_hf_to_gguf.py --outtype q8_0` writes the decoder but no
+  `qwen3vl.rope.dimension_sections`; copy the base's `[24, 20, 20, 0]` into it (equal to plain rope for speech).
+  Their audio encoders are the base's (max difference 2e-4), so the base mmproj works; `--mmproj` on them fails
+  (`thinker_config`).
+- The Speed column in these runs is not comparable: five servers shared one GPU and memory ran short (each test
+  `llama-server` holds ~9.4 GB of RAM; run two at most on a 64 GB machine).
+
 ## Test server
 
 ```bash

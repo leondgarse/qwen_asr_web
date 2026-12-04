@@ -1,0 +1,6 @@
+{
+ "url": "http://127.0.0.1:9052",
+ "language": "auto",
+ "started": "2026-12-04 10:59",
+ "note": "TheStageAI thewhisper-large-v3-turbo, transformers fp16, context as prompt"
+}
