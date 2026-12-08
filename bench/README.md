@@ -241,6 +241,36 @@ Error %, no list unless marked:
 - The Speed column in these runs is not comparable: five servers shared one GPU and memory ran short (each test
   `llama-server` holds ~9.4 GB of RAM; run two at most on a 64 GB machine).
 
+### Cohere Transcribe 2.0 (8 Dec 2026): better English, worse Mandarin
+
+`CohereLabs/cohere-transcribe-2.0` (2B, trained from scratch, 14 languages including Mandarin, Apache-2.0) in
+transformers (git main, bf16) behind a `/transcribe` shim, run `20261208-cohere2`. It takes no vocabulary list, so
+only the `none` mode was run; the language is detected when none is sent. Error %, against the 4 Dec base run:
+
+```markdown
+| Set                 | Qwen3-ASR, no list | Qwen3-ASR, own list | Cohere 2.0 |
+|---------------------|--------------------|---------------------|------------|
+| libri_other         |                3.5 |                 3.3 |        2.9 |
+| ami                 |               12.0 |                   - |        8.6 |
+| earnings22          |               11.4 |                   - |        8.5 |
+| voxpopuli           |                5.8 |                   - |        5.6 |
+| aishell1            |                3.2 |                   - |        4.9 |
+| ascend              |               10.2 |                   - |       12.6 |
+| ctx_zh              |                2.1 |                 1.4 |        7.1 |
+| ctx_zh, terms right |          1059/1301 |           1261/1301 |   475/1301 |
+| ctx_en              |                7.5 |                 5.6 |        9.9 |
+| ctx_zh_dialog       |                2.4 |                 1.4 |        6.6 |
+| noise               |               0/60 |                   - |       0/60 |
+| lecture_0819_chunks |               12.9 |                   - |        9.4 |
+```
+
+- The best English of any model tried (AMI 8.6, earnings 8.5, the lecture 9.4), and no text on noise.
+- Mandarin is clearly worse: rare terms come out as homophones (冷煤 for 冷媒, 天篮 for 天蓝), and on
+  code-switched speech it is 2.4 points behind. Without a list there is no way to fix names.
+- On the client's recorded meetings it was best on the English one and 6-8 points worse on both Mandarin ones.
+  About 2 points of that are decode loops (one word repeated dozens of times, which this server's
+  `collapse_repeats` would cut); the rest is dropped words, often around English terms in Mandarin speech.
+
 ## Test server
 
 ```bash

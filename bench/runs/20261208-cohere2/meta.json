@@ -1,0 +1,6 @@
+{
+ "url": "http://127.0.0.1:9062",
+ "language": "auto",
+ "started": "2026-12-08 20:03",
+ "note": "CohereLabs/cohere-transcribe-2.0, transformers bf16, no vocabulary (context ignored), language auto"
+}
